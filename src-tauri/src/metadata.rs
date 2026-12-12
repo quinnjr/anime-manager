@@ -7,6 +7,7 @@ use crate::anilist::{AniList, best_match};
 use crate::error::Result;
 use crate::kitsu::Kitsu;
 use crate::models::MetadataHit;
+use crate::streaming::years_differ;
 
 pub struct Providers {
     pub anilist: AniList,
@@ -65,11 +66,42 @@ impl Providers {
     /// unattended. Ranking is the same similarity used for a single provider, so a strong Kitsu
     /// hit beats a weak AniList one rather than losing on provider order.
     pub async fn best(&self, title: &str) -> Option<MetadataHit> {
+        self.best_held(title, None, |_| false).await
+    }
+
+    /// `best`, but when another provider has the same work under an entry the library already
+    /// holds, that entry: rows matched to different providers never fold, and history imported
+    /// from a Kitsu list would stay apart from files AniList matched.
+    ///
+    /// `year` is the one the files name, which the title has lost.
+    async fn best_held(&self, title: &str, year: Option<i64>, held: impl Fn(&MetadataHit) -> bool) -> Option<MetadataHit> {
         let (hits, errors) = self.search(title).await;
         for e in &errors {
             eprintln!("metadata {title}: {e}");
         }
-        best_match(title, &hits).cloned()
+        best_of_year(title, year, &hits).map(|best| prefer_held(best, &hits, held))
+    }
+}
+
+/// The best hit, except that files saying which year they are of take the entry of that name and
+/// year: the original's name is the closer one, so it would otherwise win over every remake.
+fn best_of_year<'a>(title: &str, year: Option<i64>, hits: &'a [MetadataHit]) -> Option<&'a MetadataHit> {
+    let of_year = |h: &&MetadataHit| {
+        year.is_some() && h.year.is_some() && !years_differ(year, h.year) && crate::streaming::is_named(title, h)
+    };
+    let best = best_match(title, hits);
+    if best.as_ref().is_some_and(of_year) { best } else { hits.iter().find(of_year).or(best) }
+}
+
+fn prefer_held(best: &MetadataHit, hits: &[MetadataHit], held: impl Fn(&MetadataHit) -> bool) -> MetadataHit {
+    if held(best) {
+        return best.clone();
+    }
+    let twin = hits.iter().find(|h| h.source != best.source && crate::streaming::same_work(h, best) && held(h));
+    match twin {
+        // Kitsu often has no English title, and the folder may be named by it.
+        Some(h) => MetadataHit { title_english: h.title_english.clone().or_else(|| best.title_english.clone()), ..h.clone() },
+        None => best.clone(),
     }
 }
 
@@ -83,11 +115,25 @@ pub async fn auto_match_all(
         Ok(p) => p,
         Err(_) => return 0,
     };
+    find_years(&db, &providers).await;
     let total = pending.len();
     let mut matched = 0;
     for (i, (show_id, title)) in pending.into_iter().enumerate() {
-        let changed = match providers.best(&title).await {
-            Some(hit) if db.set_anilist(show_id, &hit).is_ok() => {
+        // Only where history is involved: files alone keep the provider order they always had.
+        let matched_to = db.matched_shows().unwrap_or_default();
+        let history = db.is_streamed_only(show_id).unwrap_or(false);
+        let held = |h: &MetadataHit| {
+            matched_to
+                .get(&(h.source.clone(), h.id))
+                .is_some_and(|&id| history || db.is_streamed_only(id).unwrap_or(false))
+        };
+        let year = db.year_of_files(show_id).unwrap_or(None);
+        let changed = match providers.best_held(&title, year, held).await {
+            // Streaming history has no file to be wrong about, but matched to a neighbour it folds
+            // into that show and marks its files watched. Unsure, it waits for a Re-match.
+            Some(hit) if !crate::streaming::sure(&title, &hit) && db.is_streamed_only(show_id).unwrap_or(true) => None,
+            // The user may have matched, cleared or removed the show since the list was read.
+            Some(hit) if db.auto_match(show_id, &title, &hit).unwrap_or(false) => {
                 matched += 1;
                 Some(show_id)
             }
@@ -113,7 +159,32 @@ pub async fn auto_match_all(
         // Settings simply never drops and the library keeps showing one series as two rows.
         Err(e) => eprintln!("merging duplicate shows failed: {e}"),
     }
+    // A year learned here may show that files are not of the work that was watched.
+    if let Err(e) = db.settle_streamed() {
+        eprintln!("settling streamed episodes failed: {e}");
+    }
     matched
+}
+
+/// Look up when the matched shows began whose files name a year, for matches made before that was
+/// kept. A provider that fails is left for the next pass.
+async fn find_years(db: &crate::db::Db, providers: &Providers) {
+    let mut down = std::collections::HashSet::new();
+    for (_, source, id) in db.shows_needing_year().unwrap_or_default() {
+        if down.contains(&source) {
+            continue;
+        }
+        match providers.by_id(&source, id).await {
+            Ok(hit) => {
+                let _ = db.set_start_year(&source, id, hit.and_then(|h| h.year));
+            }
+            Err(e) => {
+                eprintln!("metadata {source} {id}: {e}");
+                down.insert(source);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +370,69 @@ mod tests {
             2,
             "and kept both files"
         );
+    }
+
+    #[test]
+    fn files_of_a_year_take_the_remake() {
+        let hit = |id, title: &str, year| MetadataHit {
+            id, source: "anilist".into(), title_romaji: title.into(), title_english: None, cover_url: None,
+            episodes: None, year: Some(year),
+        };
+        let hits = [hit(1, "Urusei Yatsura", 1981), hit(2, "Urusei Yatsura (2022)", 2022), hit(3, "Urusei Yatsura Movie", 2019)];
+        let best = |year| best_of_year("Urusei Yatsura", year, &hits).unwrap().id;
+        assert_eq!((best(None), best(Some(1981)), best(Some(2022)), best(Some(2019))), (1, 1, 2, 1));
+    }
+
+    #[test]
+    fn an_automatic_match_never_replaces_what_the_user_did_meanwhile() {
+        use crate::models::{StreamedGroup, WatchedEpisode};
+        let db = crate::db::Db::open_memory().unwrap();
+        let id = db.add_streamed("Netflix", &[StreamedGroup {
+            title: "Foo".into(), season: 1, show: None, hit: None,
+            episodes: vec![WatchedEpisode { number: 1, title: None, watched_at: None }],
+        }]).unwrap().show_ids[0];
+        let hit = |id| MetadataHit {
+            id, source: "anilist".into(), title_romaji: "Foo".into(), title_english: None, cover_url: None, episodes: None, year: None,
+        };
+        assert!(!db.auto_match(id, "Another show that had this id", &hit(1)).unwrap());
+        db.set_anilist(id, &hit(2)).unwrap();
+        assert!(!db.auto_match(id, "Foo", &hit(1)).unwrap());
+        assert_eq!(db.get_show(id).unwrap().anilist_id, Some(2));
+        db.clear_anilist(id).unwrap();
+        assert!(!db.auto_match(id, "Foo", &hit(1)).unwrap());
+    }
+
+    #[test]
+    fn files_take_the_entry_their_history_holds() {
+        use crate::models::{StreamedGroup, WatchedEpisode};
+        let hit = |id, source: &str, english: Option<&str>, episodes| MetadataHit {
+            id, source: source.into(), title_romaji: "Steins;Gate".into(), title_english: english.map(Into::into),
+            cover_url: None, episodes: Some(episodes), year: None
+        };
+        let (anilist, kitsu) = (hit(1, "anilist", Some("Steins Gate"), 24), hit(2, "kitsu", None, 24));
+        let hits = [anilist.clone(), kitsu.clone()];
+        assert_eq!(prefer_held(&anilist, &hits, |_| false).source, "anilist");
+        assert_eq!(prefer_held(&anilist, &hits, |_| true).source, "anilist");
+        assert_eq!(prefer_held(&anilist, &[anilist.clone(), hit(3, "kitsu", None, 1)], |h| h.id == 3).source, "anilist");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Steins Gate - 01.mkv"), b"x").unwrap();
+        let db = crate::db::Db::open_memory().unwrap();
+        let episodes = vec![WatchedEpisode { number: 1, title: None, watched_at: None }];
+        db.add_streamed("Kitsu", &[StreamedGroup {
+            title: "Steins;Gate".into(), season: 1, show: None, hit: Some(kitsu), episodes,
+        }]).unwrap();
+        db.add_root(dir.path().to_str().unwrap()).unwrap();
+        crate::db::run_scan(&db, &mut |_| {}).unwrap();
+        let held = db.matched_shows().unwrap();
+        for (id, title) in db.shows_needing_match().unwrap() {
+            let best = best_match(&title, &hits).unwrap();
+            assert_eq!(best.source, "anilist");
+            db.set_auto_match(id, &prefer_held(best, &hits, |h| held.contains_key(&(h.source.clone(), h.id)))).unwrap();
+        }
+        assert_eq!(db.merge_duplicate_shows().unwrap(), 1);
+        let show = db.get_show(db.list_shows("", Default::default()).unwrap()[0].id).unwrap();
+        assert_eq!(show.seasons[0].episodes[0].status, crate::models::EpisodeStatus::Played);
     }
 
     #[tokio::test]

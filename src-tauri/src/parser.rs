@@ -90,7 +90,7 @@ fn clean_title(s: &str) -> String {
 
 /// Strip a trailing season suffix ("2nd Season", "Season 2", "Part 2", "S2", roman numeral)
 /// from an already-cleaned title. Returns the season number if one was removed.
-fn strip_season_suffix(title: &mut String) -> Option<u32> {
+pub(crate) fn strip_season_suffix(title: &mut String) -> Option<u32> {
     if let Some(c) = SEASON_SUFFIX.captures(title) {
         let n = (1..=4)
             .find_map(|i| c.get(i))

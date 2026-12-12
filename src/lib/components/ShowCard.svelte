@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { ShowCard } from '#lib/api.ts';
   import Cover from '#lib/components/Cover.svelte';
+  import { isStreamedOnly } from '#lib/streaming.ts';
   let { show }: { show: ShowCard } = $props();
 </script>
 
@@ -16,6 +17,8 @@
   </div>
   <div class="mt-2">
     <div class="spine line-clamp-2 text-[0.9375rem] text-paper group-hover:text-white">{show.display_title}</div>
-    <div class="tag mt-1 tabular-nums">{show.episode_count} ep{show.episode_count === 1 ? '' : 's'}</div>
+    <div class="tag mt-1 tabular-nums">
+      {#if isStreamedOnly(show)}{show.streamed_count} streamed · no files{:else}{show.episode_count} ep{show.episode_count === 1 ? '' : 's'}{/if}
+    </div>
   </div>
 </a>

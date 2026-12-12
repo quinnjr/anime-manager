@@ -142,6 +142,32 @@ does not travel:** when a synced `llm_base_url`/`llm_model` or `torrent_base_url
 the receiver disarms `llm_test_ok`/`torrent_test_ok`, because a test that passed on one machine
 says nothing about another.
 
+## Watched elsewhere (streaming history)
+
+`streaming/` records episodes watched on a service rather than from a file; the spec is
+`docs/superpowers/specs/2026-12-11-streaming-history-design.md`. Sources: downloaded files
+(`files.rs`, format told from contents), public tracker lists (`trackers.rs`), Crunchyroll and
+HIDIVE sessions (`accounts.rs`, undocumented APIs that can break without notice), and manual entry.
+Every source yields a `History`; `streaming::preview` turns it into rows to review, and only
+`streaming_commit` writes.
+
+- Records live in `streamed_episodes`, keyed on show, season, number and service, never as rows in
+  `episodes`: an episode row is a file. A show with only streamed records has no seasons, stays on
+  the shelf, survives pruning, and is not offered over DLNA.
+- Each row and its sync record are keyed on `origin`, the show's title when it was recorded;
+  `show_id` is only where this machine files it. A fold re-points `show_id` and publishes nothing.
+  Rewriting the records under the survivor made two machines undo each other every round.
+- `settle_streamed` marks matching files played only when untouched (no position, never played). It
+  runs after an import, a scan, a fold and a sync round. An unknown viewing date stores `last_played_at = 0`,
+  never now, and the mark is never published (`episodes.settled_at` tells it from a real play): the streaming
+  record syncs and each machine settles its own files, so a corrected file has no record to undo.
+- They sync as `stream` records. Session tokens (`streaming_*` settings) never sync and
+  `get_settings` does not return them; a HIDIVE password is never stored. `vault.rs` encrypts
+  each one with a key held in the OS credential store (Credential Manager, Secret Service). There
+  is no plain-text fallback: with no store, connecting is refused before credentials are sent.
+- An episode with no whole number (or a name only) is shown for the user to number, never guessed.
+  A household Netflix export reads nothing until a profile is chosen.
+
 ## rustorrent integration
 
 `torrent.rs` is a REST client for a LAN rustorrent server: list/start/pause/recheck/remove,

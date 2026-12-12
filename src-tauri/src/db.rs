@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS shows (
   -- which provider supplied the match: 'anilist' or 'kitsu'. anilist_id holds that
   -- provider's id, so it is only an AniList id when match_source = 'anilist'.
   match_source TEXT,
+  -- 1 when the match was made unattended and the title says something the entry does not. It
+  -- still gives the show its art, but is no evidence that a streamed show is this one.
+  match_loose INTEGER NOT NULL DEFAULT 0,
+  -- the year the matched entry began: NULL when not looked up, 0 when the provider has none. Each
+  -- machine finds its own, so it does not sync.
+  start_year INTEGER,
   -- last mpv volume and window state for this show, restored on the next play. player_volume
   -- NULL means nothing has been recorded yet, so mpv's own defaults still apply.
   player_volume REAL, window_width INTEGER, window_height INTEGER,
@@ -63,7 +69,10 @@ CREATE TABLE IF NOT EXISTS episodes (
   release_group TEXT, resolution TEXT, crc TEXT,
   status TEXT NOT NULL DEFAULT 'unplayed' CHECK(status IN ('unplayed','playing','played','missing')),
   prev_status TEXT,
-  position_secs REAL NOT NULL DEFAULT 0, duration_secs REAL, last_played_at INTEGER);
+  position_secs REAL NOT NULL DEFAULT 0, duration_secs REAL, last_played_at INTEGER,
+  -- the last_played_at given when the file was marked played only because the episode was
+  -- streamed. Any later play or judgement changes last_played_at, so the two then differ.
+  settled_at INTEGER);
 -- episode_id is nullable and ON DELETE SET NULL: deleting an episode must never destroy the
 -- record of a rename, or the file is stranded under its new name with no way back.
 CREATE TABLE IF NOT EXISTS rename_log (
@@ -95,7 +104,7 @@ CREATE TABLE IF NOT EXISTS rss_feeds (
 // rss_feeds, gated on `v < 7`). This migration must not reuse it: a v7 database would hit the
 // early return above, never add the player-state columns, and break playback with
 // "no such column: player_volume". This is the v7 -> v8 step on top of develop.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 /// v9 DDL, shared by fresh-schema creation, the version-gated upgrade, and the
 /// unconditional self-heal below — one definition so the three can never drift.
@@ -115,6 +124,33 @@ const SYNC_DDL: &str =
      CREATE TABLE IF NOT EXISTS sync_libraries (
        root_id INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE,
        library TEXT NOT NULL UNIQUE);";
+
+/// v11 DDL (streaming history), shared like `TORRENT_BATCHES_DDL`. One row per episode and
+/// service: what was watched somewhere other than a file in this library. `season` is a plain
+/// number rather than a `seasons` row, because seasons are pruned once they hold no file.
+///
+/// Rows are keyed as their sync records are, on `origin`: the title the show had when the episode
+/// was recorded. `show_id` is only where this machine files it. A fold therefore re-points rows
+/// and touches no record, so machines that fold the same two shows in opposite directions have
+/// nothing to undo in each other.
+const STREAMED_DDL: &str =
+    "CREATE TABLE IF NOT EXISTS streamed_episodes (
+       origin TEXT NOT NULL,
+       show_id INTEGER NOT NULL REFERENCES shows(id) ON DELETE CASCADE,
+       season INTEGER NOT NULL, number INTEGER NOT NULL, service TEXT NOT NULL,
+       -- watched_at NULL: the source gave no date, which trackers rarely do per episode
+       title TEXT, watched_at INTEGER,
+       -- the newest sync record when `origin` was folded into another show: what was recorded
+       -- under that name until then was about a separate show (0: sync had never been set up)
+       folded_seq INTEGER,
+       PRIMARY KEY(origin, season, number, service));
+     CREATE INDEX IF NOT EXISTS streamed_by_show ON streamed_episodes(show_id, season, number);";
+
+/// Drop shows that hold neither a file nor anything streamed. A streamed-only show has no
+/// season row, so testing for seasons alone would delete the record of it on the next scan.
+const PRUNE_SHOWS_SQL: &str = "DELETE FROM shows
+     WHERE id NOT IN (SELECT show_id FROM seasons)
+       AND id NOT IN (SELECT show_id FROM streamed_episodes)";
 
 /// Bring an existing database up to `SCHEMA_VERSION`. Fresh databases get the current shape
 /// from SCHEMA directly; older ones are altered in place so no user data is lost.
@@ -137,6 +173,9 @@ fn upgrade(conn: &Connection) -> Result<()> {
     if !has("episodes", "prev_status")? {
         conn.execute_batch("ALTER TABLE episodes ADD COLUMN prev_status TEXT;")?;
     }
+    if !has("episodes", "settled_at")? {
+        conn.execute_batch("ALTER TABLE episodes ADD COLUMN settled_at INTEGER;")?;
+    }
     if !has("shows", "anilist_cleared")? {
         conn.execute_batch(
             "ALTER TABLE shows ADD COLUMN anilist_cleared INTEGER NOT NULL DEFAULT 0;",
@@ -147,6 +186,22 @@ fn upgrade(conn: &Connection) -> Result<()> {
             "ALTER TABLE shows ADD COLUMN match_source TEXT;
              UPDATE shows SET match_source = 'anilist' WHERE anilist_id IS NOT NULL;",
         )?;
+    }
+    if !has("shows", "match_loose")? {
+        conn.execute_batch("ALTER TABLE shows ADD COLUMN match_loose INTEGER NOT NULL DEFAULT 0;")?;
+        let matched: Vec<(i64, String, String)> = {
+            let mut st = conn.prepare("SELECT id, parsed_title, canonical_title FROM shows
+                 WHERE match_source IS NOT NULL AND canonical_title IS NOT NULL")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, title, canonical) in matched {
+            if crate::streaming::looks_loose(&title, &canonical) {
+                conn.execute("UPDATE shows SET match_loose = 1 WHERE id = ?1", [id])?;
+            }
+        }
+    }
+    if !has("shows", "start_year")? {
+        conn.execute_batch("ALTER TABLE shows ADD COLUMN start_year INTEGER;")?;
     }
     if !has("shows", "cover_path")? {
         conn.execute_batch("ALTER TABLE shows ADD COLUMN cover_path TEXT;")?;
@@ -201,6 +256,8 @@ fn upgrade(conn: &Connection) -> Result<()> {
     conn.execute_batch(TORRENT_BATCHES_DDL)?;
     // v10 sync tables: additive, so same unconditional self-heal.
     conn.execute_batch(SYNC_DDL)?;
+    // v11 streaming history: additive, same self-heal.
+    conn.execute_batch(STREAMED_DDL)?;
     // rename_log's foreign key cannot be altered in place; rebuild the table when it still
     // carries the old NOT NULL / ON DELETE CASCADE definition.
     let sql: String = conn
@@ -234,6 +291,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     // definition that cannot drift.
     conn.execute_batch(TORRENT_BATCHES_DDL)?;
     conn.execute_batch(SYNC_DDL)?;
+    conn.execute_batch(STREAMED_DDL)?;
     upgrade(conn)?;
     Ok(())
 }
@@ -462,6 +520,7 @@ impl Db {
                 Some(id) => {
                     let old_path: String =
                         c.query_row("SELECT path FROM episodes WHERE id = ?1", params![id], |r| r.get(0))?;
+                    unsettle(c, id, season_id, p.episode)?;
                     // A file that comes back is restored to whatever the user had judged it to be,
                     // never blanket-reset to unplayed; 'playing' is a runtime state, so it decays.
                     c.execute(
@@ -646,6 +705,7 @@ impl Db {
                     crate::sync::store::publish_season_title(c, show_id, season)?;
                 }
             }
+            unsettle(c, id, season_id, number)?;
             c.execute(
                 "UPDATE episodes SET season_id = ?2, number = ?3 WHERE id = ?1",
                 params![id, season_id, number],
@@ -673,17 +733,14 @@ impl Db {
         self.with(|c| Ok(c.execute("DELETE FROM episodes WHERE path = ?1", params![path])? > 0))
     }
 
-    /// Drop seasons and shows that no longer hold any episode.
+    /// Drop seasons that no longer hold any episode, and shows that hold nothing at all.
     pub fn prune_empty(&self) -> Result<()> {
         self.with(|c| {
             c.execute(
                 "DELETE FROM seasons WHERE id NOT IN (SELECT DISTINCT season_id FROM episodes)",
                 [],
             )?;
-            c.execute(
-                "DELETE FROM shows WHERE id NOT IN (SELECT DISTINCT show_id FROM seasons)",
-                [],
-            )?;
+            c.execute(PRUNE_SHOWS_SQL, [])?;
             Ok(())
         })
     }
@@ -760,10 +817,7 @@ impl Db {
                 "DELETE FROM seasons WHERE id NOT IN (SELECT DISTINCT season_id FROM episodes)",
                 [],
             )?;
-            c.execute(
-                "DELETE FROM shows WHERE id NOT IN (SELECT DISTINCT show_id FROM seasons)",
-                [],
-            )?;
+            c.execute(PRUNE_SHOWS_SQL, [])?;
             Ok(n)
         })
     }
@@ -774,13 +828,17 @@ impl Db {
             let sql = format!(
                 "SELECT s.id, {dt}, s.cover_url, s.cover_path,
                         (SELECT COUNT(*) FROM episodes e JOIN seasons se ON e.season_id=se.id WHERE se.show_id=s.id AND {EPISODE_PRESENT_SQL}),
-                        (SELECT COUNT(*) FROM episodes e JOIN seasons se ON e.season_id=se.id WHERE se.show_id=s.id AND {EPISODE_PRESENT_SQL} AND e.status IN ('unplayed','playing'))
+                        (SELECT COUNT(*) FROM episodes e JOIN seasons se ON e.season_id=se.id WHERE se.show_id=s.id AND {EPISODE_PRESENT_SQL} AND e.status IN ('unplayed','playing')),
+                        (SELECT COUNT(*) FROM (SELECT DISTINCT season, number FROM streamed_episodes WHERE show_id=s.id)),
+                        s.parsed_title,
+                        COALESCE(s.user_title_override, CASE WHEN s.match_loose = 0 THEN s.canonical_title END, s.parsed_title)
                  FROM shows s WHERE {dt} LIKE ?1 ESCAPE '\\' ORDER BY {order}",
                 order = sort.order_by(dt));
             let mut st = c.prepare(&sql)?;
             let rows = st.query_map(params![format!("%{}%", escape_like(filter))], |r| Ok(ShowCard {
                 id: r.get(0)?, display_title: r.get(1)?, cover_url: r.get(2)?, cover_path: r.get(3)?,
-                episode_count: r.get(4)?, unwatched_count: r.get(5)?,
+                episode_count: r.get(4)?, unwatched_count: r.get(5)?, streamed_count: r.get(6)?, parsed_title: r.get(7)?,
+                known_as: r.get(8)?,
             }))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })
@@ -804,8 +862,25 @@ impl Db {
                 cover_path: r.get(8)?,
                 match_source: r.get(9)?,
                 seasons: vec![],
+                streamed: vec![],
             })
         })?;
+        show.streamed = {
+            let mut st = c.prepare(
+                "SELECT season, number, service, MAX(title), MAX(watched_at) FROM streamed_episodes
+                 WHERE show_id = ?1 GROUP BY season, number, service ORDER BY season, number, service",
+            )?;
+            st.query_map(params![id], |r| {
+                Ok(StreamedEpisode {
+                    season: r.get(0)?,
+                    number: r.get(1)?,
+                    service: r.get(2)?,
+                    title: r.get(3)?,
+                    watched_at: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?
+        };
         let mut st =
             c.prepare("SELECT id, number, title FROM seasons WHERE show_id=?1 ORDER BY number")?;
         let seasons: Vec<(i64, u32, Option<String>)> = st
@@ -856,6 +931,10 @@ impl Db {
                 c.execute("UPDATE episodes SET status=?2, position_secs = CASE WHEN ?3 THEN 0 ELSE position_secs END,
                            last_played_at = CASE WHEN ?3 THEN ?4 ELSE last_played_at END WHERE id=?1",
                     params![id, status.as_str(), reset_pos, now()])?;
+            }
+            // Said outright, it is the user's judgement whatever it was before.
+            if status != EpisodeStatus::Playing {
+                c.execute("UPDATE episodes SET settled_at = NULL WHERE id = ?1", params![id])?;
             }
             // Publishes only when the value differs from the stored record (a playback exit's
             // position, say), never an unchanged one.
@@ -985,27 +1064,87 @@ impl Db {
     /// forever. `cover_path` is cleared because the new match's art is a different image, and
     /// the file on disk is named after the show, not the URL.
     pub fn set_anilist(&self, show_id: i64, hit: &MetadataHit) -> Result<()> {
+        self.with(|c| set_match(c, show_id, hit, false))
+    }
+
+    /// `set_anilist` for a match nobody looked at, which notes whether it is a loose one.
+    pub fn set_auto_match(&self, show_id: i64, hit: &MetadataHit) -> Result<()> {
+        let title: String =
+            self.with(|c| Ok(c.query_row("SELECT parsed_title FROM shows WHERE id = ?1", [show_id], |r| r.get(0))?))?;
+        self.auto_match(show_id, &title, hit).map(|_| ())
+    }
+
+    /// `set_auto_match`, provided the show is still the one of that title and still undecided. A
+    /// pass over a long history runs for minutes, and ids are reused. Returns whether it applied.
+    pub fn auto_match(&self, show_id: i64, title: &str, hit: &MetadataHit) -> Result<bool> {
         self.with(|c| {
-            c.execute(
-                "UPDATE shows SET anilist_id=?2, match_source=?3, canonical_title=?4, cover_url=?5,
-                 total_episodes=?6, cover_path=NULL, anilist_cleared=0 WHERE id=?1",
-                params![
-                    show_id,
-                    hit.id,
-                    hit.source,
-                    hit.title_romaji,
-                    hit.cover_url,
-                    hit.episodes
-                ],
-            )?;
-            crate::sync::store::publish_show_match(c, show_id)
+            let open: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM shows
+                   WHERE id = ?1 AND parsed_title = ?2 AND match_source IS NULL AND anilist_cleared = 0)",
+                params![show_id, title], |r| r.get(0))?;
+            if open {
+                let of_another_year = crate::streaming::years_differ(year_of_files(c, show_id)?, hit.year);
+                set_match(c, show_id, hit, of_another_year || crate::streaming::loose(title, hit))?;
+            }
+            Ok(open)
+        })
+    }
+
+    /// The year the files of a show's first season say it is of.
+    pub fn year_of_files(&self, show_id: i64) -> Result<Option<i64>> {
+        self.with(|c| year_of_files(c, show_id))
+    }
+
+    /// `year_of_files` for every show that has one.
+    pub fn file_years(&self) -> Result<std::collections::HashMap<i64, i64>> {
+        self.with(|c| {
+            let roots = root_paths(c)?;
+            let mut st = c.prepare(
+                "SELECT se.show_id, e.path FROM episodes e JOIN seasons se ON se.id = e.season_id
+                 WHERE se.number = 1 ORDER BY e.path")?;
+            let files: Vec<(i64, String)> =
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+            let mut out = std::collections::HashMap::new();
+            for (show, path) in files {
+                if !out.contains_key(&show) && let Some(year) = year_of(&path, &roots) {
+                    out.insert(show, year);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// (show, source, entry) of matches whose year is not known while their files name one.
+    pub fn shows_needing_year(&self) -> Result<Vec<(i64, String, i64)>> {
+        self.with(|c| {
+            let unknown: Vec<(i64, String, i64)> = {
+                let mut st = c.prepare(
+                    "SELECT id, match_source, anilist_id FROM shows
+                     WHERE start_year IS NULL AND match_source IS NOT NULL AND anilist_id IS NOT NULL ORDER BY id")?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?
+            };
+            let mut out = Vec::new();
+            for s in unknown {
+                if year_of_files(c, s.0)?.is_some() {
+                    out.push(s);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn set_start_year(&self, source: &str, id: i64, year: Option<i64>) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE shows SET start_year = ?3 WHERE match_source = ?1 AND anilist_id = ?2",
+                params![source, id, year.unwrap_or(0)])?;
+            Ok(())
         })
     }
 
     /// True once the user has explicitly cleared a match, so auto-match must not re-apply it.
     pub fn clear_anilist(&self, show_id: i64) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE shows SET anilist_id=NULL, canonical_title=NULL, cover_url=NULL, cover_path=NULL, total_episodes=NULL, anilist_cleared=1, match_source=NULL WHERE id=?1", params![show_id])?;
+            c.execute("UPDATE shows SET anilist_id=NULL, canonical_title=NULL, cover_url=NULL, cover_path=NULL, total_episodes=NULL, anilist_cleared=1, match_source=NULL, match_loose=0, start_year=NULL WHERE id=?1", params![show_id])?;
             crate::sync::store::publish_show_match(c, show_id)
         })
     }
@@ -1017,6 +1156,26 @@ impl Db {
             let mut st = c.prepare("SELECT id, parsed_title FROM shows WHERE match_source IS NULL AND anilist_cleared = 0 ORDER BY id")?;
             Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?)
         })
+    }
+
+    /// After a show was matched by hand: fold it with others on that entry when streaming history
+    /// is involved, since the match is what joins a history to its files. Returns the show to go to.
+    pub fn fold_rematched(&self, show_id: i64, h: &MetadataHit) -> Result<i64> {
+        let (shows, streamed): (i64, bool) = self.with(|c| Ok(c.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(id IN (SELECT show_id FROM streamed_episodes)), 0)
+             FROM shows WHERE match_source = ?1 AND anilist_id = ?2 AND match_loose = 0",
+            params![h.source, h.id], |r| Ok((r.get(0)?, r.get(1)?)))?))?;
+        if shows < 2 || !streamed {
+            return Ok(show_id);
+        }
+        self.merge_duplicate_shows()?;
+        Ok(self.matched_shows()?.get(&(h.source.clone(), h.id)).copied().unwrap_or(show_id))
+    }
+
+    pub fn is_streamed_only(&self, show_id: i64) -> Result<bool> {
+        self.with(|c| Ok(c.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM episodes e JOIN seasons se ON e.season_id = se.id WHERE se.show_id = ?1)",
+            params![show_id], |r| r.get(0))?))
     }
 
     /// Set (or clear, with None/blank) the user's own display title for a show. This is the
@@ -1098,7 +1257,12 @@ impl Db {
                                  WHERE po.source = 'merge' AND po.title = s.parsed_title),
                                 (SELECT COUNT(*) FROM episodes e JOIN seasons se ON e.season_id = se.id
                                  WHERE se.show_id = s.id)
-                         FROM shows s WHERE s.match_source = ?1 AND s.anilist_id = ?2")?;
+                         FROM shows s WHERE s.match_source = ?1 AND s.anilist_id = ?2
+                           -- A fold marks files watched from the history it brings, which a loose
+                           -- match is too little evidence for.
+                           AND (s.match_loose = 0 OR NOT EXISTS (
+                             SELECT 1 FROM streamed_episodes st JOIN shows o ON o.id = st.show_id
+                             WHERE o.match_source = ?1 AND o.anilist_id = ?2))")?;
                     st.query_map(params![source, ext_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                         .collect::<std::result::Result<_, _>>()?
                 };
@@ -1192,6 +1356,11 @@ impl Db {
                         params![keep, loser])?;
                     tx.execute("UPDATE rss_feeds SET show_id = ?1 WHERE show_id = ?2",
                         params![keep, loser])?;
+                    // Streaming history would cascade away with the loser too. Its records keep the
+                    // title they were made under, so nothing is published.
+                    tx.execute("UPDATE streamed_episodes SET show_id = ?1,
+                           folded_seq = (SELECT COALESCE(MAX(seq), 0) FROM sync_records) WHERE show_id = ?2",
+                        params![keep, loser])?;
                     // Player state is one preference set, not five independent columns, so it
                     // moves as a unit and only when the survivor has none of its own. Copying
                     // column by column could mix two shows' volume and window together.
@@ -1219,9 +1388,170 @@ impl Db {
                     if keep_after.1 != keep_before.1 { store::publish_show_match(&tx, keep)?; }
                 }
             }
+            // A streamed show and its files may only now have become one row.
+            if folded > 0 {
+                settle_streamed(&tx)?;
+            }
             tx.commit()?;
             Ok(folded)
         })
+    }
+
+    // ---- streaming history (schema v11) ----
+    /// Record episodes watched on `service`, creating shows as needed, and mark the files that
+    /// are those episodes played. One transaction: an import lands whole or not at all.
+    pub fn add_streamed(&self, service: &str, groups: &[StreamedGroup]) -> Result<StreamedResult> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let mut out = StreamedResult::default();
+            let mut shows = std::collections::BTreeSet::new();
+            for g in groups.iter().filter(|g| !g.episodes.is_empty()) {
+                let show_id = streamed_show(&tx, g)?;
+                let parsed_title: String =
+                    tx.query_row("SELECT parsed_title FROM shows WHERE id = ?1", params![show_id], |r| r.get(0))?;
+                shows.insert(show_id);
+                for e in &g.episodes {
+                    // An episode already recorded, perhaps under a title since folded in here, is
+                    // updated where it is rather than recorded twice.
+                    let origin: Option<String> = tx.query_row(
+                        "SELECT MIN(origin) FROM streamed_episodes
+                         WHERE show_id = ?1 AND season = ?2 AND number = ?3 AND service = ?4",
+                        params![show_id, g.season, e.number, service], |r| r.get(0))?;
+                    let origin = origin.unwrap_or_else(|| parsed_title.clone());
+                    // Re-importing the same history changes nothing, so it publishes nothing: a
+                    // fresh stamp on an unchanged value would beat a removal made elsewhere.
+                    let n = tx.execute(
+                        "INSERT INTO streamed_episodes(show_id, season, number, service, title, watched_at, origin)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(origin, season, number, service) DO UPDATE SET
+                           show_id = excluded.show_id,
+                           title = COALESCE(excluded.title, title),
+                           watched_at = COALESCE(MAX(excluded.watched_at, watched_at), excluded.watched_at, watched_at)
+                         WHERE show_id <> excluded.show_id
+                            OR (excluded.title IS NOT NULL AND title IS NOT excluded.title)
+                            OR (excluded.watched_at IS NOT NULL AND (watched_at IS NULL OR excluded.watched_at > watched_at))",
+                        params![show_id, g.season, e.number, service, e.title, e.watched_at, origin],
+                    )?;
+                    if n > 0 {
+                        out.episodes += 1;
+                        crate::sync::store::publish_streamed(&tx, &origin, g.season, e.number, service)?;
+                    }
+                }
+            }
+            out.shows = shows.len();
+            out.show_ids = shows.into_iter().collect();
+            out.files_marked = settle_streamed(&tx)?;
+            crate::sync::store::offer_unwatched(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    /// Forget that an episode was streamed, on every service or just one. Files keep the state
+    /// they have: the user may have watched them since. Returns false when the show held nothing
+    /// else and went with it.
+    pub fn remove_streamed(&self, show_id: i64, season: u32, number: u32, service: Option<&str>) -> Result<bool> {
+        self.with(|c| crate::sync::store::atomically(c, || {
+            let recorded: Vec<(String, String)> = {
+                let mut st = c.prepare(
+                    "SELECT origin, service FROM streamed_episodes
+                     WHERE show_id = ?1 AND season = ?2 AND number = ?3 AND (?4 IS NULL OR service = ?4)")?;
+                st.query_map(params![show_id, season, number, service], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<std::result::Result<_, _>>()?
+            };
+            for (origin, s) in &recorded {
+                c.execute(
+                    "DELETE FROM streamed_episodes WHERE origin = ?1 AND season = ?2 AND number = ?3 AND service = ?4",
+                    params![origin, season, number, s])?;
+                crate::sync::store::retract_streamed(c, origin, season, number, s)?;
+            }
+            // Files the history marked stay watched on the user's word now, with no record left to
+            // derive it from. One already corrected to be another episode is not among them, though its
+            // row waits for a scan to move; that scan takes the mark off.
+            let kept: Vec<i64> = {
+                let mut st = c.prepare(
+                    "SELECT e.id FROM episodes e JOIN seasons se ON e.season_id = se.id
+                     WHERE se.show_id = ?1 AND se.number = ?2 AND e.number = ?3 AND e.settled_at IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM parse_overrides po JOIN shows s ON s.id = se.show_id
+                   WHERE po.path = e.path
+                     AND (po.title IS NOT s.parsed_title OR po.season IS NOT se.number OR po.number IS NOT e.number))
+                       AND NOT EXISTS (SELECT 1 FROM streamed_episodes st
+                                       WHERE st.show_id = ?1 AND st.season = ?2 AND st.number = ?3)")?;
+                st.query_map(params![show_id, season, number], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?
+            };
+            for id in kept {
+                c.execute("UPDATE episodes SET settled_at = NULL WHERE id = ?1", params![id])?;
+                crate::sync::store::publish_episode_keeping_missing(c, id)?;
+            }
+            Ok(!prune_show(c, show_id)?)
+        }))
+    }
+
+    /// The show matched to each provider entry, keyed `(source, id)`.
+    pub fn matched_shows(&self) -> Result<std::collections::HashMap<(String, i64), i64>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT match_source, anilist_id, MIN(id) FROM shows
+                 WHERE match_source IS NOT NULL AND anilist_id IS NOT NULL AND match_loose = 0
+                 GROUP BY match_source, anilist_id")?;
+            Ok(st
+                .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Which provider entry each matched show is, by show id.
+    pub fn show_matches(&self) -> Result<std::collections::HashMap<i64, (String, i64)>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id, match_source, anilist_id FROM shows
+                 WHERE match_source IS NOT NULL AND anilist_id IS NOT NULL AND match_loose = 0")?;
+            Ok(st
+                .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+                .collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// What its provider calls each matched show, by show id.
+    pub fn canonical_titles(&self) -> Result<std::collections::HashMap<i64, String>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT id, canonical_title FROM shows WHERE canonical_title IS NOT NULL AND match_loose = 0")?;
+            Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Every (show, season) with a file or a streamed episode.
+    pub fn held_seasons(&self) -> Result<std::collections::HashSet<(i64, u32)>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT show_id, number FROM seasons UNION SELECT show_id, season FROM streamed_episodes")?;
+            Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Every name a show answers to, for matching an imported title against the library:
+    /// (id, season, name). The season is None for a name of the show itself, and set for a season
+    /// broadcast under a title of its own ("Non Non Biyori Repeat"). Titles that streamed shows
+    /// carried before they were folded in come last.
+    pub fn show_names(&self) -> Result<Vec<(i64, Option<u32>, String)>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id, NULL, user_title_override FROM shows WHERE user_title_override IS NOT NULL
+                 UNION ALL SELECT id, NULL, canonical_title FROM shows WHERE canonical_title IS NOT NULL AND match_loose = 0
+                 UNION ALL SELECT id, NULL, parsed_title FROM shows
+                 UNION ALL SELECT show_id, number, title FROM seasons WHERE title IS NOT NULL
+                 UNION ALL SELECT DISTINCT show_id, NULL, origin FROM streamed_episodes",
+            )?;
+            Ok(st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Mark files whose episode was streamed as played. Run after a scan, so a file that
+    /// arrives after the import ends up the same as one that was there before it.
+    pub fn settle_streamed(&self) -> Result<usize> {
+        self.with(settle_streamed)
     }
 
     pub fn library_status(&self) -> Result<LibraryStatus> {
@@ -1249,8 +1579,11 @@ impl Db {
         let duplicates: i64 = self.with(|c| {
             Ok(c.query_row(
                 "SELECT COALESCE(SUM(n - 1), 0) FROM (
-                   SELECT COUNT(*) AS n FROM shows
+                   SELECT COUNT(*) AS n FROM shows s
                    WHERE match_source IS NOT NULL AND anilist_id IS NOT NULL
+                     AND (match_loose = 0 OR NOT EXISTS (
+                       SELECT 1 FROM streamed_episodes st JOIN shows o ON o.id = st.show_id
+                       WHERE o.match_source = s.match_source AND o.anilist_id = s.anilist_id))
                    GROUP BY match_source, anilist_id HAVING COUNT(*) > 1)",
                 [],
                 |r| r.get(0),
@@ -1268,11 +1601,13 @@ impl Db {
     }
 
     /// Every show title the library already holds, so an inspection can be told what exists and
-    /// answer with one of them instead of coining a synonym that becomes a second row.
+    /// answer with one of them instead of coining a synonym that becomes a second row. Shows with
+    /// files come first: the prompt takes only so many, and a long history must not push them out.
     pub fn known_titles(&self) -> Result<Vec<String>> {
         self.with(|c| {
             let mut st = c.prepare(&format!(
-                "SELECT DISTINCT {} FROM shows ORDER BY 1",
+                "SELECT {} FROM shows s GROUP BY 1
+                 ORDER BY MAX(EXISTS (SELECT 1 FROM seasons se JOIN episodes e ON e.season_id = se.id WHERE se.show_id = s.id)) DESC, 1",
                 DISPLAY_TITLE_SQL
             ))?;
             Ok(st
@@ -1496,6 +1831,234 @@ impl Db {
     }
 }
 
+/// Delete a show that holds neither a file nor anything streamed. Returns whether it went.
+pub(crate) fn prune_show(c: &Connection, show_id: i64) -> Result<bool> {
+    Ok(c.execute(
+        "DELETE FROM shows WHERE id = ?1
+           AND NOT EXISTS (SELECT 1 FROM episodes e JOIN seasons se ON e.season_id = se.id WHERE se.show_id = ?1)
+           AND NOT EXISTS (SELECT 1 FROM streamed_episodes WHERE show_id = ?1)",
+        params![show_id],
+    )? > 0)
+}
+
+/// The show an imported group belongs to: the one the user picked, else one already matched to
+/// the same provider entry, else the row with that title, else a new row carrying the match.
+fn streamed_show(c: &Connection, g: &StreamedGroup) -> Result<i64> {
+    // A picked show folded away since the preview falls through to its match or title.
+    if let Some(id) = g.show.as_deref().map(|t| crate::sync::apply::streamed_home(c, t)).transpose()?.flatten() {
+        return Ok(id);
+    }
+    if let Some(h) = &g.hit {
+        let matched = c
+            .query_row(
+                "SELECT id FROM shows WHERE match_source = ?1 AND anilist_id = ?2 AND match_loose = 0 ORDER BY parsed_title LIMIT 1",
+                params![h.source, h.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = matched {
+            return Ok(id);
+        }
+    }
+    let title = g.title.trim();
+    if title.is_empty() {
+        return Err(AppError::Parse("a streamed show needs a title".into()));
+    }
+    let mut name = title.to_string();
+    let mut found = crate::sync::apply::streamed_home(c, &name)?;
+    // A remake can share its title exactly. The row is another entry of the same provider, so
+    // this is another show and needs a name of its own; display uses the provider's title.
+    if let (Some(id), Some(h)) = (found, &g.hit) {
+        let other: bool = c.query_row(
+            "SELECT COALESCE(match_source = ?2 AND anilist_id <> ?3 AND match_loose = 0, 0) FROM shows WHERE id = ?1",
+            params![id, h.source, h.id],
+            |r| r.get(0),
+        )?;
+        if other {
+            name = format!("{title} [{} {}]", h.source, h.id);
+            found = crate::sync::apply::streamed_home(c, &name)?;
+        }
+    }
+    // An existing row has a match, or a cleared one, that the user already settled.
+    if let Some(id) = found {
+        return Ok(id);
+    }
+    // The library may have the work from the other provider. A name in brackets was set apart from
+    // a show on purpose.
+    if let Some(h) = &g.hit && !name.ends_with(']') {
+        let mut st = c.prepare(
+            "SELECT id, canonical_title, total_episodes, NULLIF(start_year, 0) FROM shows
+             WHERE match_source <> ?1 AND canonical_title IS NOT NULL AND match_loose = 0 ORDER BY parsed_title")?;
+        let others: Vec<(i64, String, Option<i64>, Option<i64>)> = st
+            .query_map([&h.source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        if let Some(o) = others.iter().find(|o| crate::streaming::is_work(h, &o.1, o.2, o.3)) {
+            return Ok(o.0);
+        }
+    }
+    c.execute("INSERT INTO shows(parsed_title, created_at) VALUES (?1, ?2)", params![name, now()])?;
+    let id = c.last_insert_rowid();
+    // Another machine may have decided this show's match already; that outranks the import's.
+    if !crate::sync::apply::apply_for_new_show(c, &name)? && let Some(h) = &g.hit {
+        c.execute(
+            "UPDATE shows SET anilist_id=?2, match_source=?3, canonical_title=?4, cover_url=?5, total_episodes=?6,
+               start_year=?7
+             WHERE id=?1",
+            params![id, h.id, h.source, h.title_romaji, h.cover_url, h.episodes, h.year],
+        )?;
+        // With sync off a stored decision was not applied; publishing over it would still win
+        // once sync is back on.
+        use crate::sync::{keys::SyncKey, store};
+        if store::get(c, &SyncKey::ShowMatch { title: name })?.is_none_or(|r| r.value.is_none()) {
+            store::publish_show_match(c, id)?;
+        }
+    }
+    Ok(id)
+}
+
+fn set_match(c: &Connection, show_id: i64, hit: &MetadataHit, loose: bool) -> Result<()> {
+    c.execute(
+        "UPDATE shows SET anilist_id=?2, match_source=?3, canonical_title=?4, cover_url=?5,
+         total_episodes=?6, match_loose=?7, start_year=?8, cover_path=NULL, anilist_cleared=0 WHERE id=?1",
+        params![show_id, hit.id, hit.source, hit.title_romaji, hit.cover_url, hit.episodes, loose, hit.year],
+    )?;
+    crate::sync::store::publish_show_match(c, show_id)
+}
+
+fn root_paths(c: &Connection) -> Result<Vec<String>> {
+    let mut st = c.prepare("SELECT path FROM roots")?;
+    Ok(st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?)
+}
+
+/// A file's name and the folders above it up to its root, nearest first, as the parser reads them.
+fn names_of(path: &str, roots: &[String]) -> Option<(String, Vec<String>)> {
+    let p = Path::new(path);
+    let stem = p.file_stem()?.to_string_lossy().into_owned();
+    let mut dirs = Vec::new();
+    for d in p.ancestors().skip(1) {
+        dirs.extend(d.file_name().map(|n| n.to_string_lossy().into_owned()));
+        if roots.iter().any(|r| Path::new(r) == d) {
+            break;
+        }
+    }
+    Some((stem, dirs))
+}
+
+fn year_of(path: &str, roots: &[String]) -> Option<i64> {
+    let (stem, dirs) = names_of(path, roots)?;
+    crate::streaming::year_in(&stem, &dirs)
+}
+
+/// Only the first season's: later ones may be named by the year they came out themselves.
+fn year_of_files(c: &Connection, show_id: i64) -> Result<Option<i64>> {
+    let roots = root_paths(c)?;
+    let mut st = c.prepare(
+        "SELECT e.path FROM episodes e JOIN seasons se ON se.id = e.season_id
+         WHERE se.show_id = ?1 AND se.number = 1 ORDER BY e.path")?;
+    let paths: Vec<String> = st.query_map([show_id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    Ok(paths.iter().find_map(|p| year_of(p, &roots)))
+}
+
+/// A file about to become another episode loses a played mark it only got because the episode it
+/// was taken for had been streamed. Settling runs again afterwards and marks it if the episode it
+/// turns out to be was streamed too.
+fn unsettle(c: &Connection, id: i64, season_id: i64, number: u32) -> Result<()> {
+    c.execute(
+        "UPDATE episodes SET last_played_at = NULL, settled_at = NULL,
+           prev_status = CASE WHEN status = 'missing' THEN 'unplayed' ELSE prev_status END,
+           status = CASE WHEN status = 'missing' THEN status ELSE 'unplayed' END
+         WHERE id = ?1 AND (season_id <> ?2 OR number <> ?3)
+           AND position_secs = 0 AND last_played_at = settled_at
+           AND (status = 'played' OR (status = 'missing' AND prev_status = 'played'))",
+        params![id, season_id, number],
+    )?;
+    Ok(())
+}
+
+/// Mark every untouched file of a streamed episode played, dated to when it was streamed.
+///
+/// "Untouched" is the guard that makes this safe to run again and again: a file part-way
+/// through, or one the user has ever played or judged, has a position or a `last_played_at` and
+/// is left alone, so marking a streamed episode unwatched by hand sticks. A streamed episode with
+/// no known date stores 0: touched, but sorted and synced as "no viewing time".
+///
+/// Specials are numbered every which way, and an OVA, an opening and an ending can all be number 1,
+/// so a special marks its file only when there is just the one.
+///
+/// A first-season file naming a year the show did not begin in is of a remake, or of the original.
+/// It is not marked, and loses the mark if the year was only learned later.
+///
+/// A file folded in from another title is left alone when that title says it is something else.
+///
+/// Nothing is published: the mark is derived from records that sync in their own right, so other
+/// machines reach it themselves, and as a judgement it would outlive the reason for it.
+fn settle_streamed(c: &Connection) -> Result<usize> {
+    let roots = root_paths(c)?;
+    let other_year = |path: &str, began: Option<i64>| crate::streaming::years_differ(year_of(path, &roots), began);
+    let marked_already: Vec<(i64, String, Option<i64>)> = {
+        let mut st = c.prepare(
+            "SELECT e.id, e.path, s.start_year FROM episodes e
+             JOIN seasons se ON se.id = e.season_id JOIN shows s ON s.id = se.show_id
+             WHERE se.number = 1 AND s.start_year > 0 AND e.settled_at IS NOT NULL")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?
+    };
+    for (id, path, began) in marked_already {
+        if other_year(&path, began) {
+            unsettle(c, id, -1, 0)?;
+        }
+    }
+    type Candidate = (i64, i64, String, bool, String, Option<String>, Option<i64>);
+    let rows: Vec<Candidate> = {
+        let mut st = c.prepare(
+            "SELECT e.id, MAX(COALESCE(st.watched_at, 0)), e.path,
+                    EXISTS (SELECT 1 FROM parse_overrides po WHERE po.path = e.path AND po.source = 'merge'),
+                    s.parsed_title, s.canonical_title,
+                    CASE WHEN se.number = 1 THEN NULLIF(s.start_year, 0) END
+             FROM streamed_episodes st
+             JOIN shows s ON s.id = st.show_id
+             JOIN seasons se ON se.show_id = st.show_id AND se.number = st.season
+             JOIN episodes e ON e.season_id = se.id AND e.number = st.number
+             WHERE e.position_secs = 0 AND e.last_played_at IS NULL
+               AND (se.number != 0
+                    OR (SELECT COUNT(*) FROM episodes o WHERE o.season_id = se.id AND o.number = e.number) = 1)
+               AND (e.status = 'unplayed' OR (e.status = 'missing' AND e.prev_status = 'unplayed'))
+             GROUP BY e.id",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+            .collect::<std::result::Result<_, _>>()?
+    };
+    let mut marked = 0;
+    for (id, at, path, folded, title, canonical, began) in rows {
+        if other_year(&path, began) {
+            continue;
+        }
+        if folded && is_something_else(&path, &roots, &title, canonical.as_deref()) {
+            continue;
+        }
+        marked += 1;
+        // A missing file keeps the judgement in prev_status until it comes back.
+        c.execute(
+            "UPDATE episodes SET last_played_at = ?2, settled_at = ?2,
+               prev_status = CASE WHEN status = 'missing' THEN 'played' ELSE prev_status END,
+               status = CASE WHEN status = 'missing' THEN status ELSE 'played' END
+             WHERE id = ?1",
+            params![id, at],
+        )?;
+    }
+    Ok(marked)
+}
+
+/// Whether a file folded into a show names something the show is not: "Made in Abyss Movie 3" went
+/// in with "Made in Abyss" because both found one entry, and is no episode 3 of it. The fold may be
+/// older than any history, so this is read off the file's own name each time.
+fn is_something_else(path: &str, roots: &[String], title: &str, canonical: Option<&str>) -> bool {
+    let Some((stem, dirs)) = names_of(path, roots) else { return false };
+    let Some(own) = crate::parser::parse(&stem, &dirs) else { return false };
+    own.title != title
+        && crate::streaming::looks_loose(&own.title, title)
+        && canonical.is_none_or(|c| crate::streaming::looks_loose(&own.title, c))
+}
+
 pub fn run_scan(db: &Db, on_progress: &mut dyn FnMut(ScanProgress)) -> Result<ScanSummary> {
     use crate::parser::{self, ParsedName};
     use crate::scanner;
@@ -1650,6 +2213,7 @@ pub fn run_scan(db: &Db, on_progress: &mut dyn FnMut(ScanProgress)) -> Result<Sc
         summary.episodes_missing += n;
     }
     db.prune_empty()?;
+    db.settle_streamed()?;
     for (root_id, scan) in &per_root {
         db.record_root_scan(*root_id, scan)?;
     }
@@ -1851,7 +2415,7 @@ mod tests {
         db.upsert_episode(&pn("Show", 1, 1), &rf("/lib/Show/a.mkv", 1, 1)).unwrap();
     }
     fn hit(id: i64) -> MetadataHit {
-        MetadataHit { id, source: "anilist".into(), title_romaji: "Show R".into(), title_english: None, cover_url: None, episodes: Some(12) }
+        MetadataHit { id, source: "anilist".into(), title_romaji: "Show R".into(), title_english: None, cover_url: None, episodes: Some(12), year: None }
     }
     fn ov(path: &str, source: &str) -> ParseOverride {
         ParseOverride { path: path.into(), title: "Show".into(), season: 1, number: 1, kind: "episode".into(), source: source.into() }
@@ -2524,6 +3088,7 @@ mod tests {
             title_english: Some("Frieren".into()),
             cover_url: Some("http://c".into()),
             episodes: Some(28),
+            year: None,
         };
         db.set_anilist(id, &hit).unwrap();
         assert!(db.shows_needing_match().unwrap().is_empty());
@@ -2966,6 +3531,7 @@ mod tests {
                 title_english: None,
                 cover_url: None,
                 episodes: None,
+                year: None,
             },
         )
         .unwrap();
@@ -3009,6 +3575,7 @@ mod tests {
             title_english: None,
             cover_url: Some("https://img/x.jpg".into()),
             episodes: Some(13),
+            year: None,
         };
         db.set_anilist(big, &hit("Yagate Kimi ni Naru")).unwrap();
         db.set_anilist(small, &hit("Yagate Kimi ni Naru")).unwrap();
@@ -3022,6 +3589,7 @@ mod tests {
                 title_english: None,
                 cover_url: None,
                 episodes: None,
+                year: None,
             },
         )
         .unwrap();
@@ -3094,6 +3662,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: None,
+            year: None,
         };
         db.set_anilist(big, &hit("Yagate Kimi ni Naru")).unwrap();
         db.set_anilist(small, &hit("Yagate Kimi ni Naru")).unwrap();
@@ -3180,6 +3749,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: None,
+            year: None,
         };
         db.set_anilist(big, &hit).unwrap();
         db.set_anilist(small, &hit).unwrap();
@@ -3238,6 +3808,7 @@ mod tests {
                 title_english: None,
                 cover_url: None,
                 episodes: None,
+                year: None,
             },
         )
         .unwrap();
@@ -3250,6 +3821,7 @@ mod tests {
                 title_english: None,
                 cover_url: Some("https://img/s.jpg".into()),
                 episodes: Some(13),
+                year: None,
             },
         )
         .unwrap();
@@ -3299,6 +3871,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: None,
+            year: None,
         };
         db.set_anilist(big_a, &hit(101)).unwrap();
         db.set_anilist(small_a, &hit(101)).unwrap();
@@ -3367,6 +3940,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: None,
+            year: None,
         };
         db.set_anilist(first, &hit).unwrap();
         db.set_anilist(second, &hit).unwrap();
@@ -3410,6 +3984,7 @@ mod tests {
                 title_english: None,
                 cover_url: Some("https://img/x.jpg".into()),
                 episodes: None,
+                year: None,
             },
         )
         .unwrap();
@@ -3446,6 +4021,7 @@ mod tests {
                 title_english: None,
                 cover_url: Some("https://img/x.jpg".into()),
                 episodes: None,
+                year: None,
             },
         )
         .unwrap();
@@ -3781,6 +4357,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: None,
+            year: None,
         };
         db.set_anilist(id, &hit).unwrap();
         db.clear_anilist(id).unwrap();
@@ -4030,6 +4607,24 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_notes_which_old_matches_are_loose() {
+        let db = Db::open_memory().unwrap();
+        db.with(|c| {
+            for (title, canonical) in [("Made in Abyss Movie", "Made in Abyss"), ("NEW GAME!!", "NEW GAME!"), ("Hunter x Hunter", "HUNTER\u{d7}HUNTER (2011)"), ("My Hero Academia", "Boku no Hero Academia")] {
+                c.execute("INSERT INTO shows(parsed_title, canonical_title, match_source, anilist_id, created_at)
+                           VALUES (?1, ?2, 'anilist', 1, 0)", [title, canonical])?;
+            }
+            c.execute_batch("ALTER TABLE shows DROP COLUMN match_loose; PRAGMA user_version = 10;")?;
+            migrate(c)?;
+            let mut st = c.prepare("SELECT parsed_title FROM shows WHERE match_loose = 1")?;
+            let loose: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+            assert_eq!(loose, ["Made in Abyss Movie", "NEW GAME!!"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn v9_database_upgrades_to_sync_tables() {
         let db = Db::open_memory().unwrap();
         db.with(|c| {
@@ -4183,6 +4778,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: None,
+            year: None,
         };
         db.set_anilist(big, &hit).unwrap();
         db.set_anilist(small, &hit).unwrap();
@@ -4220,6 +4816,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: None,
+            year: None,
         };
         db.set_anilist(big, &hit).unwrap();
         db.set_anilist(small, &hit).unwrap();

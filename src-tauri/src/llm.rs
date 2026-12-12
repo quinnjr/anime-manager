@@ -587,6 +587,8 @@ async fn inspect_one(
         }
     }
     db.prune_empty()?;
+    // A file just moved onto a streamed episode was watched there.
+    db.settle_streamed()?;
     Ok(true)
 }
 
@@ -672,7 +674,7 @@ impl AssistQueue {
     /// Take the next folder, or finish. Popping and clearing `running` happen under one lock, so
     /// a folder enqueued concurrently is either picked up by this worker or seen by a `try_start`
     /// that now succeeds — it can never be stranded with no worker.
-    fn next_or_finish(&self) -> Option<String> {
+    pub(crate) fn next_or_finish(&self) -> Option<String> {
         let mut s = self.lock();
         if let Some(f) = s.pending.pop_front() {
             return Some(f);
@@ -843,6 +845,8 @@ pub async fn inspect_show(
         }
     }
     db.prune_empty()?;
+    // A file just moved onto a streamed episode was watched there.
+    db.settle_streamed()?;
     // Only a genuinely emptied show yields None here; a failed lookup is an error, not a silent
     // fallback to an id that may no longer exist.
     let paths = db.episode_paths_for_show(show_id)?;
@@ -1215,6 +1219,7 @@ mod tests {
                 title_english: None,
                 cover_url: None,
                 episodes: None,
+                year: None,
             },
         )
         .unwrap();

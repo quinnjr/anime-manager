@@ -18,6 +18,8 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub player: Arc<Player>,
     pub providers: Arc<Providers>,
+    /// Signed-in streaming services, for reading the user's own watch history.
+    pub accounts: Arc<crate::streaming::accounts::Accounts>,
     /// Guards the background match-and-cover pass so repeated scans cannot stack it.
     pub matching: Arc<AssistQueue>,
     pub assist: Arc<AssistQueue>,
@@ -388,33 +390,38 @@ pub async fn scan(app: AppHandle, state: State<'_, AppState>) -> Result<ScanSumm
 }
 
 /// Resolve every unmatched show and fetch any missing cover art, in the background.
-/// Guarded so repeated calls cannot stack a second pass over the same shows.
-fn spawn_match_pass(app: &AppHandle, state: &State<'_, AppState>) {
+/// Guarded so repeated calls cannot stack passes over the same shows. A call during a pass queues
+/// one more after it: the running pass works from the shows it read at its start, so it would
+/// miss any that the caller just added.
+pub(crate) fn spawn_match_pass(app: &AppHandle, state: &State<'_, AppState>) {
     let db = state.db.clone();
     let providers = state.providers.clone();
     let matching = state.matching.clone();
     let app = app.clone();
+    matching.enqueue(["pass".to_string()]);
     tauri::async_runtime::spawn(async move {
         let Some(_guard) = matching.try_start() else {
             return;
         };
-        let a = app.clone();
-        metadata::auto_match_all(db.clone(), providers.clone(), move |p| {
-            if let Some(id) = p.changed {
-                let _ = a.emit("show-updated", id);
-            }
-            let _ = a.emit("match-progress", &p);
-        })
-        .await;
-        let a = app.clone();
-        // Cover art comes second: the URLs only exist once a match has been applied.
-        anilist::download_missing_covers(db, providers.anilist.client().clone(), move |p| {
-            if let Some(id) = p.changed {
-                let _ = a.emit("show-updated", id);
-            }
-            let _ = a.emit("match-progress", &p);
-        })
-        .await;
+        while matching.next_or_finish().is_some() {
+            let a = app.clone();
+            metadata::auto_match_all(db.clone(), providers.clone(), move |p| {
+                if let Some(id) = p.changed {
+                    let _ = a.emit("show-updated", id);
+                }
+                let _ = a.emit("match-progress", &p);
+            })
+            .await;
+            let a = app.clone();
+            // Cover art comes second: the URLs only exist once a match has been applied.
+            anilist::download_missing_covers(db.clone(), providers.anilist.client().clone(), move |p| {
+                if let Some(id) = p.changed {
+                    let _ = a.emit("show-updated", id);
+                }
+                let _ = a.emit("match-progress", &p);
+            })
+            .await;
+        }
         let _ = app.emit("match-progress", MatchProgress::default());
         let _ = app.emit("library-changed", ());
     });
@@ -490,6 +497,8 @@ pub const SETTING_AUTO_SCAN_MINS: &str = "auto_scan_interval_mins";
 /// The values are frontend-owned, see `ShowSort`/`SHOW_SORTS` in
 /// `src/lib/api.ts` — only the key is pinned here.
 pub const SETTING_LIBRARY_SORT: &str = "library_sort";
+/// "true" keeps shows with no files off the shelf; the key is HIDE_STREAMED_KEY in api.ts.
+pub const SETTING_HIDE_STREAMED: &str = "library_hide_streamed";
 /// Default cadence. Kept in sync with DEFAULT_AUTO_SCAN_MINS in src/lib/autoScan.ts.
 pub const DEFAULT_AUTO_SCAN_MINS: &str = "15";
 
@@ -566,6 +575,9 @@ fn settings_map(db: &Db) -> Result<HashMap<String, String>> {
         m.insert(SETTING_AUTO_SCAN_MINS.into(), v);
     }
     // The shelf order; echoed only when stored, the shelf defaults to title itself.
+    if let Some(v) = db.get_setting(SETTING_HIDE_STREAMED)? {
+        m.insert(SETTING_HIDE_STREAMED.into(), v);
+    }
     if let Some(v) = db.get_setting(SETTING_LIBRARY_SORT)? {
         m.insert(SETTING_LIBRARY_SORT.into(), v);
     }
@@ -786,6 +798,7 @@ pub async fn rematch(
     match_id: Option<i64>,
     source: Option<String>,
 ) -> Result<ShowDetail> {
+    let mut show_id = show_id;
     match match_id {
         Some(id) => {
             let source = source.unwrap_or_else(|| crate::anilist::SOURCE.to_string());
@@ -793,6 +806,7 @@ pub async fn rematch(
                 crate::error::AppError::Network(format!("no {source} entry {id}"))
             })?;
             state.db.set_anilist(show_id, &hit)?;
+            show_id = state.db.fold_rematched(show_id, &hit)?;
             // Fetch the art in the background: it is a network round trip on someone else's CDN
             // and must not hold the modal open, nor let a stalled fetch block the command.
             if let Some(url) = hit.cover_url.clone() {

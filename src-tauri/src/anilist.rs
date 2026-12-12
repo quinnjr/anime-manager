@@ -8,7 +8,7 @@ const QUERY: &str = r#"
 query ($q: String, $id: Int) {
   Page(perPage: 5) {
     media(search: $q, id: $id, type: ANIME) {
-      id title { romaji english } coverImage { large } episodes
+      id title { romaji english } coverImage { large } episodes startDate { year }
     }
   }
 }"#;
@@ -60,6 +60,27 @@ pub fn similarity(a: &str, b: &str) -> f64 {
     2.0 * shared as f64 / (ba.len() + bb.len()) as f64
 }
 
+/// The marks that end a title, which are all that tells some sequels apart: "Gintama'", "K-ON!!".
+pub fn end_marks(s: &str) -> String {
+    let s = s.trim().replace('\u{2019}', "'");
+    let words = s.trim_end_matches(|c: char| !c.is_alphanumeric());
+    s[words.len()..].chars().filter(|c| "!'.\u{b0}\u{266a}".contains(*c)).collect()
+}
+
+/// How a hit's names that spell `title` end: `Some(true)` when one ends the same way,
+/// `Some(false)` when they all end differently, None when no name spells it.
+fn same_ending(title: &str, h: &MetadataHit) -> Option<bool> {
+    let (key, marks) = (normalize(title), end_marks(title));
+    let names = [Some(&h.title_romaji), h.title_english.as_ref()];
+    names.into_iter().flatten().filter(|n| normalize(n) == key).map(|n| end_marks(n) == marks).max()
+}
+
+/// The hit is the neighbour of the show asked for: "K-ON!" for "K-ON!!". A title without marks
+/// proves nothing, since release names drop them.
+pub fn is_neighbour(title: &str, h: &MetadataHit) -> bool {
+    !end_marks(title).is_empty() && same_ending(title, h) == Some(false)
+}
+
 /// The best hit for `title`, or None when nothing is close enough to apply unattended.
 pub fn best_match<'a>(title: &str, hits: &'a [MetadataHit]) -> Option<&'a MetadataHit> {
     hits.iter()
@@ -74,8 +95,15 @@ pub fn best_match<'a>(title: &str, hits: &'a [MetadataHit]) -> Option<&'a Metada
         })
         .filter(|(_, s)| *s >= MIN_AUTO_MATCH_SIMILARITY)
         // `max_by` keeps the LAST of equal maxima, which would hand every exact tie to whichever
-        // provider is appended last. Keep the first instead, so provider order is the tiebreak.
-        .reduce(|best, cur| if cur.1 > best.1 { cur } else { best })
+        // provider is appended last. Keep the first instead, so provider order is the tiebreak,
+        // after the marks similarity cannot see.
+        .reduce(|best, cur| {
+            let spelled = |h: &MetadataHit| {
+                let same = |n: &str| n.trim().to_lowercase() == title.trim().to_lowercase();
+                (same_ending(title, h) == Some(true), same(&h.title_romaji) || h.title_english.as_deref().is_some_and(same))
+            };
+            if cur.1 > best.1 || (cur.1 == best.1 && spelled(cur.0) > spelled(best.0)) { cur } else { best }
+        })
         .map(|(h, _)| h)
 }
 
@@ -144,6 +172,7 @@ impl AniList {
                         .and_then(|t| t.as_str())
                         .map(String::from),
                     episodes: m.get("episodes").and_then(|e| e.as_i64()),
+                    year: m.pointer("/startDate/year").and_then(|y| y.as_i64()),
                 })
             })
             .collect())
@@ -289,7 +318,7 @@ mod tests {
     fn body() -> serde_json::Value {
         serde_json::json!({"data":{"Page":{"media":[
             {"id":154587,"title":{"romaji":"Sousou no Frieren","english":"Frieren: Beyond Journey's End"},
-             "coverImage":{"large":"https://img/x.jpg"},"episodes":28},
+             "coverImage":{"large":"https://img/x.jpg"},"episodes":28,"startDate":{"year":2023}},
             {"id":1,"title":{"romaji":"Other","english":null},"coverImage":{"large":null},"episodes":null}
         ]}}})
     }
@@ -340,6 +369,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: None,
+            year: None,
         }];
         assert!(
             best_match("Bagel Girl", &hits).is_none(),
@@ -352,6 +382,7 @@ mod tests {
             title_english: Some("Frieren: Beyond Journey's End".into()),
             cover_url: None,
             episodes: None,
+            year: None,
         }];
         assert_eq!(
             best_match("Frieren", &hits).map(|h| h.id),
@@ -432,6 +463,7 @@ mod tests {
             title_english: None,
             cover_url: Some(format!("{}/{n}", server.uri())),
             episodes: None,
+            year: None,
         };
 
         db.set_anilist(id, &hit("a.jpg")).unwrap();
@@ -510,6 +542,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: None,
+            year: None,
         };
         let hits = vec![mk("anilist", 154587), mk("kitsu", 46474)];
         let best = best_match("Sousou no Frieren", &hits).unwrap();
@@ -524,6 +557,7 @@ mod tests {
                 title_english: None,
                 cover_url: None,
                 episodes: None,
+                year: None,
             },
         ];
         assert_eq!(best_match("Sousou no Frieren", &hits).unwrap().id, 1);
