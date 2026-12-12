@@ -1064,6 +1064,7 @@ mod tests {
             title_english: None,
             cover_url: None,
             episodes: Some(episodes),
+            year: None,
         }
     }
 

@@ -1,12 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, onEvent, SHOW_SORTS, LIBRARY_SORT_KEY, type ShowCard as ShowCardT, type ShowSort } from '#lib/api.ts';
+  import { api, onEvent, SHOW_SORTS, LIBRARY_SORT_KEY, HIDE_STREAMED_KEY, type ShowCard as ShowCardT, type ShowSort } from '#lib/api.ts';
   import { isTypingTarget } from '#lib/keys.ts';
   import { toasts } from '#lib/stores/toasts.svelte.ts';
   import { saveShelfScroll, restoreAfterLoad } from '#lib/shelfScroll.ts';
+  import { isStreamedOnly } from '#lib/streaming.ts';
   import ShowCard from '#lib/components/ShowCard.svelte';
 
-  let shows = $state<ShowCardT[]>([]);
+  let all = $state<ShowCardT[]>([]);
+  let hideStreamed = $state(false);
+  const streamedOnly = $derived(all.filter(isStreamedOnly).length);
+  const shows = $derived(hideStreamed ? all.filter((s) => !isStreamedOnly(s)) : all);
   let filter = $state('');
   let sort = $state<ShowSort>('title');
   let search: HTMLInputElement | undefined = $state();
@@ -21,7 +25,7 @@
     try {
       const rows = await api.listShows(filter, sort);
       if (mine !== generation) return false;
-      shows = rows;
+      all = rows;
       return true;
     } catch (e) {
       if (mine === generation) toasts.error(e);
@@ -43,11 +47,17 @@
     try { await api.setSetting(LIBRARY_SORT_KEY, next); } catch (e) { toasts.error(e); }
   }
 
+  async function changeHide(hide: boolean) {
+    hideStreamed = hide;
+    try { await api.setSetting(HIDE_STREAMED_KEY, String(hide)); } catch (e) { toasts.error(e); }
+  }
+
   onMount(() => {
     api.getSettings()
       .then((s) => {
         const saved = s[LIBRARY_SORT_KEY] as ShowSort | undefined;
         if (saved && SHOW_SORTS.some((o) => o.value === saved)) sort = saved;
+        hideStreamed = s[HIDE_STREAMED_KEY] === 'true';
       })
       .catch(() => {})
       // Restore only after the first load repopulates the grid: scrolling earlier lands on
@@ -80,6 +90,12 @@
     </h1>
   </div>
   <span class="flex-1"></span>
+  {#if streamedOnly > 0}
+    <label class="flex items-center gap-2" title="Shows you watched elsewhere and have no files for">
+      <input type="checkbox" checked={hideStreamed} onchange={(e) => changeHide(e.currentTarget.checked)} />
+      <span class="tag">hide {streamedOnly} without files</span>
+    </label>
+  {/if}
   <label class="flex items-center gap-2">
     <span class="eyebrow">order</span>
     <select
@@ -101,7 +117,7 @@
   />
 </div>
 
-{#if shows.length === 0}
+{#if shows.length === 0 && streamedOnly === 0}
   <div class="border border-dashed border-edge px-6 py-14 text-center">
     <p class="spine text-lg text-paper">Nothing on the shelf yet</p>
     <p class="mt-1.5 text-sm text-muted">Point it at the folder your anime lives in and it will be read and catalogued.</p>

@@ -200,6 +200,7 @@
         <span class="tag">reading {assist.progress.done}/{assist.progress.total}</span>
       </span>
     {/if}
+    <a class="btn" href="/streaming">Watched elsewhere</a>
     <a class="btn" href="/settings">Settings</a>
   </header>
   <main class="flex-1 px-6 py-7">{@render children()}</main>
