@@ -46,7 +46,9 @@ pub const DEFAULT_DELAY_MS: u64 = 500;
 const SYSTEM_PROMPT: &str = "You are a meticulous anime media librarian. You receive one folder of video files from a fansub/BD release plus a regex parser's current guess for each file. \
 Decide the anime title (romaji as listed on AniList, no release-group tags, no quality tags), the season number, and for every file its kind and numbering. \
 kind is one of: \"episode\" (a numbered TV episode), \"special\" (OVA/OAD/NCOP/NCED/OP/ED/PV/CM/menu/recap/extra; these go to season 0), \"movie\" (a film or one-shot; season 1, episode 1 unless numbered), \"ignore\" (samples, trailers for other works, junk). \
-If a file belongs to a different anime than the folder (e.g. a bundled spin-off), set its own \"title\". \
+A file's \"title\" is the anime series that file belongs to, never the name of the episode itself: leave it null \
+unless the file belongs to a different anime than the folder (e.g. a bundled spin-off), and put an episode's own name \
+(\"Excretion Without Honor and Humanity\", \"The Door to the New Residence\") in \"episode_title\" instead. \
 You may be given the titles this library already holds. If this folder is the same series as one of them - a different \
 release, a different naming of it, or another season - reply with that exact existing title, character for character, so \
 the episodes join it instead of starting a second entry. Only coin a new title when it is genuinely a different series. \
@@ -57,7 +59,7 @@ season 2 of \"K-On!\". Treat these as a later season of the parent series, not a
 \"season_title\" to null when the season has no name of its own beyond a number. A remake, a spin-off with its own cast, \
 or a film is a different work, not a later season. \
 Respond with JSON only, no prose, exactly this shape: \
-{\"title\": string, \"season\": integer|null, \"season_title\": string|null, \"files\": [{\"name\": string, \"kind\": \"episode\"|\"special\"|\"movie\"|\"ignore\", \"season\": integer, \"episode\": integer, \"title\": string|null, \"season_title\": string|null}], \"notes\": string}. \
+{\"title\": string, \"season\": integer|null, \"season_title\": string|null, \"files\": [{\"name\": string, \"kind\": \"episode\"|\"special\"|\"movie\"|\"ignore\", \"season\": integer, \"episode\": integer, \"title\": string|null, \"episode_title\": string|null, \"season_title\": string|null}], \"notes\": string}. \
 \"name\" must be copied verbatim from the input. Keep episode numbers as printed in the file name (do not renumber to absolute).";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +100,11 @@ pub struct FileDecision {
     pub episode: Option<u32>,
     #[serde(default)]
     pub title: Option<String>,
+    /// The episode's own name, when the file carries one. Never written anywhere: it exists so the
+    /// model has somewhere to put that name other than `title`, and so `drop_episode_names` can
+    /// recognise a `title` that is really an episode name.
+    #[serde(default)]
+    pub episode_title: Option<String>,
     /// The name this file's season was released under, when the sequel carries its own title.
     /// Per-file because one whole-show request can span several differently-named seasons.
     #[serde(default)]
@@ -432,7 +439,61 @@ pub fn parse_inspection(reply: &str) -> Result<FolderInspection> {
     if v.title.trim().is_empty() {
         return Err(AppError::Parse("LLM reply had an empty title".into()));
     }
+    let mut v = v;
+    drop_episode_names(&mut v);
     Ok(v)
+}
+
+/// Lower-cased letters and digits only, so punctuation and separators (`_`, `.`, ` - `) do not
+/// decide whether one name contains another.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Clear every per-file `title` that is really the episode's own name. Models reliably confuse
+/// the two when a file name carries an episode title ("S01E01-Koshi, Becomes a Dorm Mother.mkv"),
+/// and every such answer would otherwise become a show of its own, one per episode, pinned by an
+/// override that survives every rescan. A cleared title falls back to the folder's, which is
+/// what the file would have joined had the model left it null. Three independent tells:
+/// - the model said so itself: `title` equals that file's `episode_title`;
+/// - the file name holds the folder's title and then, after it, this `title`
+///   ("Tamako Market 01 That Girl is the Cute Daughter of a Mochi Shop Owner.mkv"), while a
+///   spin-off's title would contain the folder's title, not follow it;
+/// - most of the folder's files carry a title of their own that no other file shares. A
+///   bundled spin-off or film is a file or two beside a run of episodes; a different "series"
+///   for nearly every file is a list of episode names.
+fn drop_episode_names(v: &mut FolderInspection) {
+    let folder = squash(&v.title);
+    let own = |d: &FileDecision| -> Option<String> {
+        d.title
+            .as_deref()
+            .map(squash)
+            .filter(|t| !t.is_empty() && *t != folder)
+    };
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut judged = 0usize;
+    for d in v.files.iter().filter(|d| d.kind != KIND_IGNORE) {
+        judged += 1;
+        if let Some(t) = own(d) {
+            *counts.entry(t).or_default() += 1;
+        }
+    }
+    let singles = counts.values().filter(|&&n| n == 1).count();
+    let names_episodes = singles >= 2 && singles * 2 > judged;
+    for d in &mut v.files {
+        let Some(t) = own(d) else { continue };
+        let said_so = d.episode_title.as_deref().map(squash).is_some_and(|e| e == t);
+        let base = squash(Path::new(&d.name).file_name().and_then(|s| s.to_str()).unwrap_or(&d.name));
+        let follows_folder = !folder.is_empty()
+            && !t.contains(&folder)
+            && base
+                .find(&folder)
+                .is_some_and(|at| base[at + folder.len()..].contains(&t));
+        let unshared = names_episodes && counts.get(&t) == Some(&1);
+        if said_so || follows_folder || unshared {
+            d.title = None;
+        }
+    }
 }
 
 /// Shorten a folder to its path relative to the library root that contains it. Matching is on a
@@ -955,6 +1016,62 @@ fn normalize_kind(kind: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn per_file_titles(content: &str) -> Vec<Option<String>> {
+        parse_inspection(content).unwrap().files.into_iter().map(|f| f.title).collect()
+    }
+
+    #[test]
+    fn episode_names_in_title_are_dropped_when_most_files_carry_one() {
+        // A real reply for an "S01E01-<episode name>.mkv" release: every episode became a show.
+        let content = r#"{"title":"Megami-ryou no Ryoubo-kun","season":1,"files":[
+            {"name":"S01E01-Koshi, Becomes a Dorm Mother.mkv","kind":"episode","season":1,"episode":1,"title":"Koshi, Becomes a Dorm Mother"},
+            {"name":"S01E02-The Problem with Kiriya and Serene.mkv","kind":"episode","season":1,"episode":2,"title":"The Problem with Kiriya and Serene"},
+            {"name":"S01E03-Kiriya Wishes Upon a Christmas.mkv","kind":"episode","season":1,"episode":3,"title":"Kiriya Wishes Upon a Christmas"}
+        ],"notes":""}"#;
+        assert_eq!(per_file_titles(content), vec![None, None, None]);
+    }
+
+    #[test]
+    fn episode_name_following_the_folder_title_is_dropped_even_alone() {
+        let content = r#"{"title":"Tamako Market","season":1,"files":[
+            {"name":"Tamako Market 01 That Girl is the Cute Daughter of a Mochi Shop Owner (BD1080p).mkv","kind":"episode","season":1,"episode":1,"title":"That Girl is the Cute Daughter of a Mochi Shop Owner"}
+        ],"notes":""}"#;
+        assert_eq!(per_file_titles(content), vec![None]);
+        let ova = r#"{"title":"Panty and Stocking with Garterbelt","season":1,"files":[
+            {"name":"[Underwater] Panty and Stocking with Garterbelt OVA - In Sanitarybox (BD 720p).mkv","kind":"special","season":0,"episode":1,"title":"In Sanitarybox"}
+        ],"notes":""}"#;
+        assert_eq!(per_file_titles(ova), vec![None]);
+    }
+
+    #[test]
+    fn a_title_the_model_also_gave_as_the_episode_title_is_dropped() {
+        let content = r#"{"title":"Sekirei","season":1,"files":[
+            {"name":"07_The Black Sekirei_KDG.mkv","kind":"episode","season":1,"episode":7,"title":"The Black Sekirei","episode_title":"The Black Sekirei"}
+        ],"notes":""}"#;
+        assert_eq!(per_file_titles(content), vec![None]);
+    }
+
+    #[test]
+    fn a_bundled_spin_off_keeps_its_own_title() {
+        // A few one-off works beside a run of episodes are what per-file titles are for.
+        let mut files: Vec<String> = (1..=12)
+            .map(|n| format!(r#"{{"name":"[UTW] Carnival Phantasm - {n:02}.mkv","kind":"episode","season":1,"episode":{n},"title":null}}"#))
+            .collect();
+        files.push(r#"{"name":"[UTW] Carnival Phantasm EX Season.mkv","kind":"movie","season":1,"episode":1,"title":"Carnival Phantasm EX Season"}"#.into());
+        files.push(r#"{"name":"[UTW] Fate Prototype.mkv","kind":"movie","season":1,"episode":1,"title":"Fate/Prototype"}"#.into());
+        files.push(r#"{"name":"[UTW] Illya-jou.mkv","kind":"movie","season":1,"episode":1,"title":"Carnival Phantasm: Illya-jou"}"#.into());
+        let content = format!(r#"{{"title":"Carnival Phantasm","season":1,"files":[{}],"notes":""}}"#, files.join(","));
+        let titles = per_file_titles(&content);
+        assert_eq!(
+            titles[12..].to_vec(),
+            vec![
+                Some("Carnival Phantasm EX Season".to_string()),
+                Some("Fate/Prototype".to_string()),
+                Some("Carnival Phantasm: Illya-jou".to_string())
+            ]
+        );
+    }
     use crate::models::{MetadataHit, ShowSort};
     use crate::parser::ParsedName;
     use crate::scanner::RawFile;
