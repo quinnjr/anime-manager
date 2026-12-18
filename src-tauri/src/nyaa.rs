@@ -71,6 +71,40 @@ fn touches(span: Option<(usize, usize)>, start: usize, end: usize) -> bool {
     span.map(|(s, e)| start <= e && end >= s).unwrap_or(false)
 }
 
+/// Spans of the season number in explicit markers (`S2`, `Season 2`,
+/// `2nd Season`). `Show S2 - 03` is season 2 episode 3, so a `NN-MM` range
+/// starting at that number is not a range, and the number is not an episode.
+fn season_number_spans(stem: &str) -> Vec<(usize, usize)> {
+    TITLE_SEASON_RE
+        .captures_iter(stem)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
+
+fn starts_in(spans: &[(usize, usize)], start: usize) -> bool {
+    spans.iter().any(|&(s, e)| start >= s && start < e)
+}
+
+/// `NN-MM` ranges, skipping any that start at a season number. The search
+/// resumes just past that number, so the `01-12` in `S2 - 01-12` is still
+/// found rather than swallowed by the skipped `2 - 01`.
+fn episode_ranges(stem: &str) -> Vec<regex::Match<'_>> {
+    let season_spans = season_number_spans(stem);
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(m) = RANGE_RE.find_at(stem, at) {
+        match season_spans.iter().find(|&&(s, e)| m.start() >= s && m.start() < e) {
+            Some(&(_, end)) => at = end,
+            None => {
+                at = m.end();
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
 /// A `[v2]` / `[ver2]` release-revision token: never a release group.
 static VERSION_TOKEN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)^(?:v\d+|ver\d+)$").unwrap());
 
@@ -116,9 +150,10 @@ pub fn classify_title(title: &str) -> Option<SingleEpisode> {
         .map(|m| (m.start(), m.end()))
         .collect();
     let res_span: Option<(usize, usize)> = RESOLUTION_RE.find(stem).map(|m| (m.start(), m.end()));
+    let season_spans = season_number_spans(stem);
     // Any `NN-MM` style range means this is not one episode.
-    if RANGE_RE
-        .find_iter(stem)
+    if episode_ranges(stem)
+        .iter()
         .any(|m| !touches(res_span, m.start(), m.end()))
     {
         return None;
@@ -156,6 +191,10 @@ pub fn classify_title(title: &str) -> Option<SingleEpisode> {
         }
         // Skip an unbracketed resolution token (`Show - 06 1080p`).
         if inside(res_span, m.start(), m.end()) {
+            continue;
+        }
+        // Skip the season number in `Season 2 - 03`.
+        if starts_in(&season_spans, m.start()) {
             continue;
         }
         // Standalone: bounded by non-alphanumerics on both sides, so
@@ -229,7 +268,7 @@ pub fn parse_batch_title(title: &str) -> Option<BatchInfo> {
         .map(|m| m.as_str().to_lowercase());
     let res_span: Option<(usize, usize)> =
         RESOLUTION_RE.find(stem).map(|m| (m.start(), m.end()));
-    for m in RANGE_RE.find_iter(stem) {
+    for m in episode_ranges(stem) {
         if touches(res_span, m.start(), m.end()) {
             continue;
         }
@@ -557,7 +596,8 @@ fn owned_episodes(show: &ShowDetail) -> Vec<Owned> {
 /// Episode numbers to hunt, per season: gaps strictly inside the owned range,
 /// plus continuation past the owned max for season 1 only, where a known
 /// total (`shows.total_episodes`) ceilings it. Unmatched and null-total shows
-/// hunt gaps only — never guess unaired numbers.
+/// get no listed continuation here — [`probe_season`] asks Nyaa instead,
+/// so unaired numbers are never guessed.
 fn wanted_numbers(per_season: &BTreeMap<u32, Vec<u32>>, total: Option<u32>) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     for (&season, nums) in per_season {
@@ -580,6 +620,53 @@ fn wanted_numbers(per_season: &BTreeMap<u32, Vec<u32>>, total: Option<u32>) -> V
         }
     }
     out
+}
+
+/// Most episodes probed past the owned max in one hunt. Probing stops at the
+/// first number Nyaa has nothing for, so this only bounds a runaway (a title
+/// whose query keeps matching another series).
+pub const MAX_PROBE: u32 = 30;
+
+/// The season a probe walks forward from, with its owned max: the latest
+/// owned season, unless season 1 is ceilinged by a known total (that case is
+/// listed outright by [`wanted_numbers`]). Earlier seasons are finished — the
+/// show moved on — so probing them would only collect the next season's
+/// lookalike numbers.
+fn probe_season(per_season: &BTreeMap<u32, Vec<u32>>, total: Option<u32>) -> Option<(u32, u32)> {
+    let (&season, nums) = per_season.iter().next_back()?;
+    let max = *nums.iter().max()?;
+    if season == 1 && total.is_some() {
+        return None;
+    }
+    Some((season, max))
+}
+
+/// `S2`, `S02E05`, `2nd Season`, `Season 2`: an explicit season a release
+/// names. Nyaa titles without one are season 1 or absolute-numbered.
+static TITLE_SEASON_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s(\d{1,2})(?:e\d+)?|(\d{1,2})(?:st|nd|rd|th)\s+season|season\s+(\d{1,2}))(?:$|[^a-z0-9])").unwrap()
+});
+
+fn title_season(title: &str) -> Option<u32> {
+    let c = TITLE_SEASON_RE.captures(stem_of(title))?;
+    c.get(1)
+        .or_else(|| c.get(2))
+        .or_else(|| c.get(3))
+        .and_then(|m| m.as_str().parse().ok())
+}
+
+/// Whether a probed release belongs to `season`. A title naming another
+/// season never does. Past season 1 the title must say so — by marker or by
+/// the season's broadcast name — because the query names only the number,
+/// and season 1's episode of that number is the likeliest hit.
+fn probe_hit_in_season(title: &str, season: u32, season_title: Option<&str>) -> bool {
+    match title_season(title) {
+        Some(s) => s == season,
+        None if season == 1 => true,
+        None => season_title
+            .map(|t| t.trim().to_lowercase())
+            .is_some_and(|t| !t.is_empty() && title.to_lowercase().contains(&t)),
+    }
 }
 
 /// Modal value of one owned-release field, lowercased for case-insensitive
@@ -645,7 +732,79 @@ fn by_seeders_desc(v: &mut [WantedHit]) {
     v.sort_by_key(|b| std::cmp::Reverse(b.seeders));
 }
 
+/// Per-query search state for one hunt: preferences plus the hits already
+/// fetched, so a query is sent once and searches are spaced.
+struct Hunt<'a> {
+    nyaa: &'a Nyaa,
+    pref_group: Option<String>,
+    pref_res: Option<String>,
+    /// Untruncated, best first: a probe filters by season before capping.
+    seen: HashMap<String, CachedHits>,
+}
+
+impl Hunt<'_> {
+    /// Strict hits and near-misses for episode `number` under `query`,
+    /// best first and uncapped. One request per distinct query string.
+    async fn fetch(&mut self, query: &str, number: u32) -> Result<&CachedHits> {
+        if !self.seen.contains_key(query) {
+            if !self.seen.is_empty() {
+                // Space per-query searches so a multi-season hunt
+                // does not burst the tracker.
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            let mut strict: Vec<WantedHit> = Vec::new();
+            let mut alts: Vec<WantedHit> = Vec::new();
+            for h in self.nyaa.search(query).await? {
+                // `Some` already guarantees a single episode (no batch/range).
+                let Some(s) = classify_title(&h.title) else {
+                    continue;
+                };
+                if s.episode != number {
+                    continue;
+                }
+                let hit = WantedHit {
+                    title: h.title,
+                    page_url: h.page_url,
+                    torrent_url: h.torrent_url,
+                    info_hash: h.info_hash,
+                    size_bytes: h.size_bytes,
+                    seeders: h.seeders,
+                };
+                let group_ok = self
+                    .pref_group
+                    .as_deref()
+                    .is_none_or(|g| s.group.as_deref() == Some(g));
+                let res_ok = self
+                    .pref_res
+                    .as_deref()
+                    .is_none_or(|r| s.resolution.as_deref() == Some(r));
+                if group_ok && res_ok {
+                    strict.push(hit);
+                } else {
+                    alts.push(hit);
+                }
+            }
+            by_seeders_desc(&mut strict);
+            by_seeders_desc(&mut alts);
+            self.seen
+                .insert(query.to_string(), CachedHits { strict, alts });
+        }
+        Ok(&self.seen[query])
+    }
+}
+
+/// Cap a hit list for the wire, keeping only hits `keep` accepts.
+fn capped(hits: &[WantedHit], max: usize, keep: impl Fn(&WantedHit) -> bool) -> Vec<WantedHit> {
+    hits.iter().filter(|h| keep(h)).take(max).cloned().collect()
+}
+
 /// Hunt a show's missing episodes on Nyaa with strict release matching.
+///
+/// Gaps (and season 1 up to a known total) are listed whether or not Nyaa has
+/// them. Past the owned max of the latest season, numbers are probed one at a
+/// time and listed only while Nyaa has a single-episode release for them in
+/// that season: an airing show's newest episodes are found without guessing
+/// unaired ones, which would end the probe with nothing listed.
 ///
 /// Pure query: writes nothing, emits no events. Errors (network, non-200, RSS
 /// parse) abort loudly — on-demand means surfaced, not swallowed.
@@ -662,74 +821,54 @@ pub async fn find_missing(db: &Db, nyaa: &Nyaa, show_id: i64) -> Result<Vec<Want
         Some(t) if t > 0 => Some(t as u32),
         _ => None,
     };
-    let pref_group = modal_group(&owned);
-    let pref_res = modal_resolution(&owned);
+    let mut hunt = Hunt {
+        nyaa,
+        pref_group: modal_group(&owned),
+        pref_res: modal_resolution(&owned),
+        seen: HashMap::new(),
+    };
 
-    // One request per distinct query string: the query names the episode
-    // number only, so (1,2) and (2,2) ask Nyaa the same thing, and the strict
-    // filter is episode-scoped too — filtered hits are shared. The linked
-    // view page disambiguates cross-season lookalikes.
-    let mut seen: HashMap<String, CachedHits> = HashMap::new();
+    // The query names the episode number only, so (1,2) and (2,2) ask Nyaa
+    // the same thing, and the strict filter is episode-scoped too — filtered
+    // hits are shared. The linked view page disambiguates cross-season
+    // lookalikes.
     let mut wanted = Vec::new();
     for (season, number) in wanted_numbers(&per_season, total) {
         let query = format!("{} {number}", show.display_title);
-        let (hits, alts) = if let Some(cached) = seen.get(&query) {
-            (cached.strict.clone(), cached.alts.clone())
-        } else {
-            if !seen.is_empty() {
-                // Space per-query searches so a multi-season hunt
-                // does not burst the tracker.
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            }
-            let mut kept: Vec<WantedHit> = Vec::new();
-            let mut near: Vec<WantedHit> = Vec::new();
-            for h in nyaa.search(&query).await? {
-                // `Some` already guarantees a single episode (no batch/range).
-                let Some(s) = classify_title(&h.title) else {
-                    continue;
-                };
-                if s.episode != number {
-                    continue;
-                }
-                let hit = WantedHit {
-                    title: h.title,
-                    page_url: h.page_url,
-                    torrent_url: h.torrent_url,
-                    info_hash: h.info_hash,
-                    size_bytes: h.size_bytes,
-                    seeders: h.seeders,
-                };
-                let group_ok = pref_group
-                    .as_deref()
-                    .is_none_or(|g| s.group.as_deref() == Some(g));
-                let res_ok = pref_res
-                    .as_deref()
-                    .is_none_or(|r| s.resolution.as_deref() == Some(r));
-                if group_ok && res_ok {
-                    kept.push(hit);
-                } else {
-                    near.push(hit);
-                }
-            }
-            by_seeders_desc(&mut kept);
-            by_seeders_desc(&mut near);
-            kept.truncate(MAX_HITS);
-            near.truncate(MAX_ALTS);
-            seen.insert(
-                query,
-                CachedHits {
-                    strict: kept.clone(),
-                    alts: near.clone(),
-                },
-            );
-            (kept, near)
-        };
+        let found = hunt.fetch(&query, number).await?;
         wanted.push(WantedEpisode {
             season,
             number,
-            hits,
-            alts,
+            hits: capped(&found.strict, MAX_HITS, |_| true),
+            alts: capped(&found.alts, MAX_ALTS, |_| true),
         });
+    }
+
+    if let Some((season, max)) = probe_season(&per_season, total) {
+        // A sequel broadcast under its own name is released under it too.
+        let season_title = show
+            .seasons
+            .iter()
+            .find(|s| s.number == season)
+            .and_then(|s| s.title.clone())
+            .filter(|t| !t.trim().is_empty());
+        let base = season_title.as_deref().unwrap_or(&show.display_title);
+        for number in max + 1..=max.saturating_add(MAX_PROBE) {
+            let query = format!("{base} {number}");
+            let found = hunt.fetch(&query, number).await?;
+            let in_season = |h: &WantedHit| probe_hit_in_season(&h.title, season, season_title.as_deref());
+            let hits = capped(&found.strict, MAX_HITS, in_season);
+            let alts = capped(&found.alts, MAX_ALTS, in_season);
+            if hits.is_empty() && alts.is_empty() {
+                break;
+            }
+            wanted.push(WantedEpisode {
+                season,
+                number,
+                hits,
+                alts,
+            });
+        }
     }
     Ok(wanted)
 }
@@ -1047,6 +1186,16 @@ mod tests {
         format!("<?xml version=\"1.0\"?><rss version=\"2.0\" xmlns:nyaa=\"https://nyaa.si/xmlns/nyaa\"><channel>{items}</channel></rss>")
     }
 
+    /// An empty feed for any query no other mock answers: where the probe
+    /// past the owned max runs out. Lowest priority, so `mock_q` wins.
+    async fn mock_empty_rest(server: &MockServer) {
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(rss_wrap("")))
+            .with_priority(u8::MAX)
+            .mount(server)
+            .await;
+    }
+
     async fn mock_q(server: &MockServer, q: &str, items: &str) {
         Mock::given(method("GET"))
             .and(query_param("page", "rss"))
@@ -1087,6 +1236,7 @@ mod tests {
         db.set_anilist(show_id, &match_stub("T", 6)).unwrap();
 
         let server = MockServer::start().await;
+        mock_empty_rest(&server).await;
         mock_q(
             &server,
             "T 3",
@@ -1146,6 +1296,7 @@ mod tests {
         let show_id = db.list_shows("", ShowSort::Title).unwrap()[0].id;
 
         let server = MockServer::start().await;
+        mock_empty_rest(&server).await;
         // Two near-misses (wrong group, wrong res), one batch (excluded),
         // one wrong episode (excluded). Seeders out of order to pin sorting.
         // Seven same-episode near-misses total would exceed the cap; here two
@@ -1269,6 +1420,7 @@ mod tests {
         let show_id = db.list_shows("", ShowSort::Title).unwrap()[0].id;
 
         let server = MockServer::start().await;
+        mock_empty_rest(&server).await;
         let mut items = String::new();
         for i in 0..7u32 {
             items.push_str(&item_xml(
@@ -1297,6 +1449,7 @@ mod tests {
         let show_id = db.list_shows("", ShowSort::Title).unwrap()[0].id;
 
         let server = MockServer::start().await;
+        mock_empty_rest(&server).await;
         mock_q(
             &server,
             "BM 2",
@@ -1338,12 +1491,13 @@ mod tests {
         db.set_status(ep2, EpisodeStatus::Missing).unwrap();
 
         let server = MockServer::start().await;
+        mock_empty_rest(&server).await;
         mock_q(&server, "U 2", &item_xml("[G] U - 02 [1080p]", 201, 4)).await;
 
         let wanted = find_missing(&db, &Nyaa::with_endpoint(server.uri()).unwrap(), show_id)
             .await
             .unwrap();
-        assert_eq!(wanted.len(), 1, "gaps only, nothing past max without a total");
+        assert_eq!(wanted.len(), 1, "gaps only: Nyaa has nothing past max");
         assert_eq!((wanted[0].season, wanted[0].number), (1, 2));
         assert_eq!(wanted[0].hits.len(), 1);
     }
@@ -1363,6 +1517,7 @@ mod tests {
         let show_id = db.list_shows("", ShowSort::Title).unwrap()[0].id;
 
         let server = MockServer::start().await;
+        mock_empty_rest(&server).await;
         // (1,2) and (2,2) ask the same `D 2`: exactly one HTTP request.
         Mock::given(method("GET"))
             .and(query_param("page", "rss"))
@@ -1674,14 +1829,160 @@ mod tests {
         db.set_anilist(show_id, &match_stub("Z", 0)).unwrap();
 
         let server = MockServer::start().await;
+        mock_empty_rest(&server).await;
         mock_q(&server, "Z 3", &item_xml("[G] Z - 03 [1080p]", 401, 4)).await;
 
         let wanted = find_missing(&db, &Nyaa::with_endpoint(server.uri()).unwrap(), show_id)
             .await
             .unwrap();
-        assert_eq!(wanted.len(), 1, "gap only, no continuation past max");
+        assert_eq!(wanted.len(), 1, "gap only: Nyaa has nothing past max");
         assert_eq!((wanted[0].season, wanted[0].number), (1, 3));
         assert_eq!(wanted[0].hits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn airing_show_probes_past_max_until_nyaa_runs_out() {
+        // An airing show: no total yet, so only Nyaa can say what has aired.
+        let db = Db::open_memory().unwrap();
+        for e in [1u32, 2, 3] {
+            db.upsert_episode(
+                &pn("A", 1, e, Some("G"), Some("1080p")),
+                &rf(&format!("/lib/A/0{e}.mkv")),
+            )
+            .unwrap();
+        }
+        let show_id = db.list_shows("", ShowSort::Title).unwrap()[0].id;
+
+        let server = MockServer::start().await;
+        mock_q(
+            &server,
+            "A 4",
+            &format!(
+                "{}{}",
+                item_xml("[G] A - 04 [1080p]", 801, 40),
+                item_xml("[G] A - 03 [1080p]", 802, 90),
+            ),
+        )
+        .await;
+        // Only another group has episode 5 out so far: still listed, as alts.
+        mock_q(&server, "A 5", &item_xml("[Other] A - 05 [1080p]", 803, 12)).await;
+        Mock::given(method("GET"))
+            .and(query_param("q", "A 6"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(rss_wrap("")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("q", "A 7"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(rss_wrap("")))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let wanted = find_missing(&db, &Nyaa::with_endpoint(server.uri()).unwrap(), show_id)
+            .await
+            .unwrap();
+        let nums: Vec<(u32, u32)> = wanted.iter().map(|w| (w.season, w.number)).collect();
+        assert_eq!(nums, vec![(1, 4), (1, 5)], "the first empty number ends the probe");
+        assert_eq!(wanted[0].hits.len(), 1);
+        assert_eq!(wanted[0].hits[0].page_url, "https://nyaa.si/view/801");
+        assert!(wanted[1].hits.is_empty());
+        assert_eq!(wanted[1].alts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn latest_season_probe_skips_season_one_lookalikes() {
+        let db = Db::open_memory().unwrap();
+        for (s, e, p) in [
+            (1u32, 1u32, "/lib/T/S1/01.mkv"),
+            (1, 2, "/lib/T/S1/02.mkv"),
+            (2, 1, "/lib/T/S2/01.mkv"),
+            (2, 2, "/lib/T/S2/02.mkv"),
+        ] {
+            db.upsert_episode(&pn("T", s, e, Some("G"), Some("1080p")), &rf(p))
+                .unwrap();
+        }
+        let show_id = db.list_shows("", ShowSort::Title).unwrap()[0].id;
+        // A season-1 total must not stop the latest season's probe.
+        db.set_anilist(show_id, &match_stub("T", 2)).unwrap();
+
+        let server = MockServer::start().await;
+        mock_q(
+            &server,
+            "T 3",
+            &format!(
+                "{}{}{}",
+                item_xml("[G] T - 03 [1080p]", 901, 80),
+                item_xml("[G] T S2 - 03 [1080p]", 902, 20),
+                item_xml("[G] T S3 - 03 [1080p]", 903, 5),
+            ),
+        )
+        .await;
+        // Only season 1's episode 4 exists: not season 2's, so the probe ends.
+        mock_q(&server, "T 4", &item_xml("[G] T - 04 [1080p]", 904, 80)).await;
+        mock_empty_rest(&server).await;
+
+        let wanted = find_missing(&db, &Nyaa::with_endpoint(server.uri()).unwrap(), show_id)
+            .await
+            .unwrap();
+        let nums: Vec<(u32, u32)> = wanted.iter().map(|w| (w.season, w.number)).collect();
+        assert_eq!(nums, vec![(2, 3)], "earlier seasons are never probed");
+        assert_eq!(wanted[0].hits.len(), 1);
+        assert_eq!(wanted[0].hits[0].title, "[G] T S2 - 03 [1080p]");
+        assert!(wanted[0].alts.is_empty(), "another season is not a near-miss");
+    }
+
+    #[test]
+    fn season_marker_before_the_episode_is_not_a_range() {
+        for (title, ep) in [
+            ("[SubsPlease] Show S2 - 03 (1080p) [ABCDEF12].mkv", 3),
+            ("[G] Show Season 2 - 03 [1080p]", 3),
+            ("[G] Show 2nd Season - 03 [1080p]", 3),
+            ("[G] Show S02E03 [1080p]", 3),
+        ] {
+            assert_eq!(classify_title(title).map(|s| s.episode), Some(ep), "{title}");
+            assert_eq!(parse_batch_title(title), None, "{title}");
+        }
+        assert!(classify_title("[G] Show S2 - 01-12 [1080p]").is_none(), "a real range still rejects");
+        assert_eq!(
+            parse_batch_title("[G] Show S2 - 01-12 [1080p]").map(|b| (b.first, b.last)),
+            Some((1, 12))
+        );
+    }
+
+    #[test]
+    fn title_season_markers() {
+        assert_eq!(title_season("[G] Show S2 - 05 [1080p]"), Some(2));
+        assert_eq!(title_season("Show.S02E05.1080p.WEB.mkv"), Some(2));
+        assert_eq!(title_season("[G] Show 2nd Season - 05"), Some(2));
+        assert_eq!(title_season("[G] Show Season 3 - 05"), Some(3));
+        assert_eq!(title_season("[G] Show - 05 [1080p]"), None);
+        assert_eq!(title_season("[G] Show - 05 [ABCDEF12]"), None);
+        assert_eq!(title_season("[G] Steins;Gate - 05"), None);
+    }
+
+    #[test]
+    fn probe_hits_must_name_a_later_season() {
+        assert!(probe_hit_in_season("[G] Show - 05", 1, None));
+        assert!(!probe_hit_in_season("[G] Show S2 - 05", 1, None));
+        assert!(probe_hit_in_season("[G] Show S2 - 05", 2, None));
+        assert!(!probe_hit_in_season("[G] Show - 05", 2, None), "unmarked reads as season 1");
+        assert!(
+            probe_hit_in_season("[G] Non Non Biyori Repeat - 05", 2, Some("Non Non Biyori Repeat")),
+            "a broadcast name stands in for the marker"
+        );
+        assert!(!probe_hit_in_season("[G] Show - 05", 2, Some("  ")));
+    }
+
+    #[test]
+    fn probe_season_is_the_latest_unless_season_one_is_ceilinged() {
+        let mut per: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        assert_eq!(probe_season(&per, None), None);
+        per.insert(1, vec![1, 3, 2]);
+        assert_eq!(probe_season(&per, None), Some((1, 3)));
+        assert_eq!(probe_season(&per, Some(12)), None, "the total lists it outright");
+        per.insert(2, vec![1, 2]);
+        assert_eq!(probe_season(&per, Some(12)), Some((2, 2)));
     }
 
     #[test]

@@ -20,8 +20,20 @@ For each season the show owns (season 0 excluded — specials are never hunted):
   The ceiling is `shows.total_episodes` from the metadata match and applies to
   season 1; other seasons hunt gaps only (their totals are unknown).
 
-Unmatched shows (no `total_episodes`) hunt gaps only. Airing shows whose total is
-null hunt gaps only — never guess unaired numbers.
+- **Probe** (revised 2026-12-17): past the owned max of the latest owned season —
+  unless that is season 1 with a known total, listed outright above — numbers are
+  searched one at a time and listed only while Nyaa has a single-episode release
+  for them (strict or near-miss). The first number with none ends the probe, capped
+  at `MAX_PROBE` (30) searches. Unmatched shows and airing shows whose total is null
+  are covered by this, and so is an airing sequel in season 2+, whose total is never
+  known: before this revision they hunted gaps only, so the newest episodes of a
+  currently airing show were never offered. Nothing is guessed — an unaired number
+  is never listed, only searched for once.
+- A probed hit must belong to the probed season. A title naming another season
+  (`S3`, `3rd Season`, `Season 3`) never counts; past season 1 the title must name
+  the season, or carry the season's broadcast name (`seasons.title`, which is then
+  also the probe's query text), since the query names only the number and season
+  1's episode of that number is the likeliest hit. Earlier seasons are never probed.
 
 ## Owned-release preferences
 
@@ -64,7 +76,10 @@ A hit survives only when all hold:
 4. Title is a single episode: drop ranges (`01-12`, `6-7`), `Batch`,
    `Complete`, `Collection`, multi-episode packs. Volumes (`Vol.`) and movies
    (   `Movie`/`Movies`) are likewise rejected as non-episodes — word-boundaried, so `backpack` survives.
-- SxxEyy and scene-style titles are supported by the classifier.
+- SxxEyy and scene-style titles are supported by the classifier. A season marker
+  before the episode (`Show S2 - 03`, `Show Season 2 - 03`) is neither a range nor
+  the episode number: before 2026-12-17 the classifier read `2 - 03` as a range and
+  dropped every such sequel release.
 
 Best (highest seeders) strict hit per wanted episode is the row's link; size and
 seeders displayed beside it. Episodes with no strict hit render a "no strict
