@@ -174,9 +174,17 @@ Request: one folder per call. Content is the ancestor path (relative to the root
 the file names (max 200, sorted), and the regex parser's current guess per file.
 The model returns JSON only:
 `{ "title": str, "season": int|null, "files": [ { "name": str, "kind":
-"episode"|"special"|"movie"|"ignore", "season": int, "episode": int, "title": str|null } ],
-"notes": str }`. Code fences are tolerated; anything unparseable is a `Parse` error
+"episode"|"special"|"movie"|"ignore", "season": int, "episode": int, "title": str|null,
+"episode_title": str|null } ], "notes": str }`. Code fences are tolerated; anything unparseable is a `Parse` error
 and the folder is left as the regex saw it.
+
+A file's `title` names the series it belongs to and is only set for a file from a different
+anime than the folder; the episode's own name goes in `episode_title`, which is never stored.
+Models confuse the two whenever a file name carries an episode title, and each such answer
+would become a show of its own, pinned by an override that survives every rescan. So
+`parse_inspection` clears a per-file `title` that equals the file's `episode_title`, that follows
+the folder's title inside the file name without containing it, or that is one of the distinct
+titles carried by most of the folder's files; the file then joins the folder's title.
 
 Persistence: `parse_overrides(path PRIMARY KEY, title, season, number, kind, source,
 created_at)`. `run_scan` consults it before the regex parser for every file, so an
