@@ -478,7 +478,7 @@ pub fn set_status(
     episode_id: i64,
     status: EpisodeStatus,
 ) -> Result<()> {
-    state.db.set_status(episode_id, status)?;
+    state.db.judge(episode_id, status)?;
     let ep = state.db.get_episode(episode_id)?;
     let _ = app.emit(
         "playback-changed",

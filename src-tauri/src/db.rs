@@ -922,27 +922,31 @@ impl Db {
     /// Set an episode's status. Setting the status it already has leaves the row alone, so
     /// re-marking a watched episode neither rewinds it nor re-stamps its synced record (a fresh
     /// stamp for an unchanged judgement could beat a real change made on another machine).
+    ///
+    /// Watching one copy of an episode watches them all. Unplayed goes no further than this file:
+    /// it is also what a playback stopped part-way writes, which says nothing about the others.
+    /// `judge` is the one for the user's own word.
     pub fn set_status(&self, id: i64, status: EpisodeStatus) -> Result<()> {
-        self.with(|c| {
-            let old: Option<String> =
-                c.query_row("SELECT status FROM episodes WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
-            if old.as_deref() != Some(status.as_str()) {
-                let reset_pos = status == EpisodeStatus::Played;
-                c.execute("UPDATE episodes SET status=?2, position_secs = CASE WHEN ?3 THEN 0 ELSE position_secs END,
-                           last_played_at = CASE WHEN ?3 THEN ?4 ELSE last_played_at END WHERE id=?1",
-                    params![id, status.as_str(), reset_pos, now()])?;
-            }
-            // Said outright, it is the user's judgement whatever it was before.
-            if status != EpisodeStatus::Playing {
-                c.execute("UPDATE episodes SET settled_at = NULL WHERE id = ?1", params![id])?;
-            }
-            // Publishes only when the value differs from the stored record (a playback exit's
-            // position, say), never an unchanged one.
-            if matches!(status, EpisodeStatus::Played | EpisodeStatus::Unplayed) {
-                crate::sync::store::publish_episode(c, id)?;
+        self.with(|c| crate::sync::store::atomically(c, || {
+            set_own_status(c, id, status)?;
+            if status == EpisodeStatus::Played {
+                set_copies_watched(c, id, true)?;
             }
             Ok(())
-        })
+        }))
+    }
+
+    /// `set_status` for a mark made by hand, where unwatched covers every copy too. Otherwise
+    /// the row for the episode would fall to a copy still marked watched and look unchanged.
+    pub fn judge(&self, id: i64, status: EpisodeStatus) -> Result<()> {
+        self.with(|c| crate::sync::store::atomically(c, || {
+            set_own_status(c, id, status)?;
+            match status {
+                EpisodeStatus::Played => set_copies_watched(c, id, true),
+                EpisodeStatus::Unplayed => set_copies_watched(c, id, false),
+                _ => Ok(()),
+            }
+        }))
     }
 
     /// Put back the status an episode had before a playback that recorded nothing. Position
@@ -2048,6 +2052,97 @@ fn settle_streamed(c: &Connection) -> Result<usize> {
     Ok(marked)
 }
 
+fn set_own_status(c: &Connection, id: i64, status: EpisodeStatus) -> Result<()> {
+    let old: Option<String> =
+        c.query_row("SELECT status FROM episodes WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+    if old.as_deref() != Some(status.as_str()) {
+        let reset_pos = status == EpisodeStatus::Played;
+        c.execute("UPDATE episodes SET status=?2, position_secs = CASE WHEN ?3 THEN 0 ELSE position_secs END,
+                   last_played_at = CASE WHEN ?3 THEN ?4 ELSE last_played_at END WHERE id=?1",
+            params![id, status.as_str(), reset_pos, now()])?;
+    }
+    // Said outright, it is the user's judgement whatever it was before.
+    if status != EpisodeStatus::Playing {
+        c.execute("UPDATE episodes SET settled_at = NULL WHERE id = ?1", params![id])?;
+    }
+    // Publishes only when the value differs from the stored record (a playback exit's
+    // position, say), never an unchanged one.
+    if matches!(status, EpisodeStatus::Played | EpisodeStatus::Unplayed) {
+        crate::sync::store::publish_episode(c, id)?;
+    }
+    Ok(())
+}
+
+/// Mark the other copies of an episode watched, or unwatched. A copy that already agrees is not
+/// touched, so nothing is re-stamped; one that is playing writes its own result when it stops; a
+/// missing one keeps the judgement in `prev_status` until it comes back.
+fn set_copies_watched(c: &Connection, id: i64, watched: bool) -> Result<()> {
+    for copy in copies_of(c, id)? {
+        let changed = if watched {
+            c.execute(
+                "UPDATE episodes SET position_secs = 0, last_played_at = ?2, settled_at = NULL,
+                   prev_status = CASE WHEN status = 'missing' THEN 'played' ELSE prev_status END,
+                   status = CASE WHEN status = 'missing' THEN status ELSE 'played' END
+                 WHERE id = ?1 AND (status = 'unplayed' OR (status = 'missing' AND prev_status IS NOT 'played'))",
+                params![copy, now()],
+            )?
+        } else {
+            c.execute(
+                "UPDATE episodes SET settled_at = NULL,
+                   prev_status = CASE WHEN status = 'missing' THEN 'unplayed' ELSE prev_status END,
+                   status = CASE WHEN status = 'missing' THEN status ELSE 'unplayed' END
+                 WHERE id = ?1 AND (status = 'played' OR (status = 'missing' AND prev_status = 'played'))",
+                params![copy],
+            )?
+        };
+        if changed > 0 {
+            crate::sync::store::publish_episode_keeping_missing(c, copy)?;
+        }
+    }
+    Ok(())
+}
+
+/// The other files of the same episode: same season row, same number.
+///
+/// Sharing a number is not always being the same episode, and the exceptions are those of
+/// `settle_streamed`: specials (an OVA, an opening and an ending can all be number 1), a remake
+/// filed with its original, and a file folded in from a title that says it is something else.
+fn copies_of(c: &Connection, id: i64) -> Result<Vec<i64>> {
+    type Row = (i64, String, bool, String, Option<String>, Option<i64>);
+    let rows: Vec<Row> = {
+        let mut st = c.prepare(
+            "SELECT e.id, e.path,
+                    EXISTS (SELECT 1 FROM parse_overrides po WHERE po.path = e.path AND po.source = 'merge'),
+                    s.parsed_title, s.canonical_title,
+                    CASE WHEN se.number = 1 THEN NULLIF(s.start_year, 0) END
+             FROM episodes me
+             JOIN episodes e ON e.season_id = me.season_id AND e.number = me.number
+             JOIN seasons se ON se.id = e.season_id
+             JOIN shows s ON s.id = se.show_id
+             WHERE me.id = ?1 AND se.number != 0",
+        )?;
+        st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+            .collect::<std::result::Result<_, _>>()?
+    };
+    if rows.len() < 2 {
+        return Ok(vec![]);
+    }
+    let roots = root_paths(c)?;
+    let differ = crate::streaming::years_differ;
+    // (id, the year its name gives) of the files that are the episode they are filed as.
+    let genuine: Vec<(i64, Option<i64>)> = rows
+        .into_iter()
+        .filter_map(|(id, path, folded, title, canonical, began)| {
+            let year = year_of(&path, &roots);
+            let other = differ(year, began)
+                || (folded && is_something_else(&path, &roots, &title, canonical.as_deref()));
+            (!other).then_some((id, year))
+        })
+        .collect();
+    let Some(&(_, year)) = genuine.iter().find(|(e, _)| *e == id) else { return Ok(vec![]) };
+    Ok(genuine.into_iter().filter(|&(e, y)| e != id && !differ(y, year)).map(|(e, _)| e).collect())
+}
+
 /// Whether a file folded into a show names something the show is not: "Made in Abyss Movie 3" went
 /// in with "Made in Abyss" because both found one entry, and is no episode 3 of it. The fold may be
 /// older than any history, so this is read off the file's own name each time.
@@ -2747,6 +2842,104 @@ mod tests {
         db.set_status(id, EpisodeStatus::Played).unwrap();
         assert_eq!(ep_record(&db, "Alpha/a1.mkv").unwrap(), played);
         assert_eq!(db.get_episode(id).unwrap().last_played_at, at, "re-marking does not bump the time");
+    }
+
+    /// Adds each file as `(title, season, number, path)` and returns the ids in that order.
+    fn seed_files(db: &Db, files: &[(&str, u32, u32, &str)]) -> Vec<i64> {
+        files
+            .iter()
+            .enumerate()
+            .map(|(i, (title, season, number, path))| {
+                db.upsert_episode(&pn(title, *season, *number), &rf(path, i as u64 + 1, 1)).unwrap();
+                db.with(|c| Ok(c.query_row("SELECT id FROM episodes WHERE path = ?1", [path], |r| r.get(0))?)).unwrap()
+            })
+            .collect()
+    }
+    fn statuses(db: &Db, ids: &[i64]) -> Vec<EpisodeStatus> {
+        ids.iter().map(|&id| db.get_episode(id).unwrap().status).collect()
+    }
+
+    #[test]
+    fn watching_one_copy_marks_the_others_and_publishes_them() {
+        use EpisodeStatus::{Played, Unplayed};
+        let db = Db::open_memory().unwrap();
+        sync_on(&db, "/lib", LIB);
+        let ids = seed_files(&db, &[
+            ("Show", 1, 1, "/lib/a/01.mkv"),
+            ("Show", 1, 1, "/lib/b/01.mkv"),
+            ("Show", 1, 2, "/lib/a/02.mkv"),
+            ("Show", 2, 1, "/lib/s2/01.mkv"),
+            ("Other", 1, 1, "/lib/o/01.mkv"),
+        ]);
+        db.set_position(ids[1], 300.0, Some(1400.0)).unwrap();
+        db.set_status(ids[0], Played).unwrap();
+        assert_eq!(statuses(&db, &ids), [Played, Played, Unplayed, Unplayed, Unplayed]);
+        assert_eq!(db.get_episode(ids[1]).unwrap().position_secs, 0.0);
+        let rec = ep_record(&db, "b/01.mkv").unwrap();
+        assert_eq!(rec.value.as_ref().unwrap()["status"], "played");
+        // A copy that already agrees is not stamped again.
+        db.set_status(ids[0], Played).unwrap();
+        assert_eq!(ep_record(&db, "b/01.mkv").unwrap(), rec);
+    }
+
+    #[test]
+    fn only_a_mark_by_hand_unwatches_the_other_copies() {
+        use EpisodeStatus::{Played, Unplayed};
+        let db = Db::open_memory().unwrap();
+        sync_on(&db, "/lib", LIB);
+        let ids = seed_files(&db, &[("Show", 1, 1, "/lib/a/01.mkv"), ("Show", 1, 1, "/lib/b/01.mkv")]);
+        db.judge(ids[0], Played).unwrap();
+        // What a second viewing stopped part-way writes.
+        db.set_status(ids[0], Unplayed).unwrap();
+        assert_eq!(statuses(&db, &ids), [Unplayed, Played]);
+        db.judge(ids[0], Unplayed).unwrap();
+        assert_eq!(statuses(&db, &ids), [Unplayed, Unplayed]);
+        assert_eq!(ep_record(&db, "b/01.mkv").unwrap().value.unwrap()["status"], "unplayed");
+    }
+
+    #[test]
+    fn a_missing_copy_comes_back_watched_and_a_playing_one_is_left_alone() {
+        use EpisodeStatus::{Missing, Played, Playing};
+        let db = Db::open_memory().unwrap();
+        let ids = seed_files(&db, &[
+            ("Show", 1, 1, "/lib/a/01.mkv"),
+            ("Show", 1, 1, "/lib/b/01.mkv"),
+            ("Show", 1, 1, "/lib/c/01.mkv"),
+        ]);
+        db.set_status(ids[2], Playing).unwrap();
+        let seen = ["/lib/a/01.mkv".to_string(), "/lib/c/01.mkv".to_string()];
+        db.mark_missing_within(&["/lib".into()], &seen).unwrap();
+        db.set_status(ids[0], Played).unwrap();
+        assert_eq!(statuses(&db, &ids), [Played, Missing, Playing]);
+        db.upsert_episode(&pn("Show", 1, 1), &rf("/lib/b/01.mkv", 2, 1)).unwrap();
+        assert_eq!(statuses(&db, &ids), [Played, Played, Playing]);
+    }
+
+    #[test]
+    fn files_that_only_share_a_number_are_not_copies() {
+        use EpisodeStatus::{Played, Unplayed};
+        let db = Db::open_memory().unwrap();
+        db.add_root("/lib").unwrap();
+        let ids = seed_files(&db, &[
+            // An OVA and an opening.
+            ("Show", 0, 1, "/lib/Show/OVA 1.mkv"),
+            ("Show", 0, 1, "/lib/Show/NCOP 1.mkv"),
+            // The original and its remake.
+            ("Yatsura", 1, 1, "/lib/Yatsura (1981)/Yatsura - 01.mkv"),
+            ("Yatsura", 1, 1, "/lib/Yatsura (2022)/Yatsura - 01.mkv"),
+            // A film folded into the series, beside two real copies.
+            ("Made in Abyss", 1, 3, "/lib/Made in Abyss/Made in Abyss - 03.mkv"),
+            ("Made in Abyss", 1, 3, "/lib/Made in Abyss Movie/Made in Abyss Movie 3.mkv"),
+            ("Made in Abyss", 1, 3, "/lib/Made in Abyss [BD]/Made in Abyss - 03.mkv"),
+        ]);
+        db.set_override(&ParseOverride {
+            title: "Made in Abyss".into(), number: 3,
+            ..ov("/lib/Made in Abyss Movie/Made in Abyss Movie 3.mkv", "merge")
+        }).unwrap();
+        for i in [0, 2, 4] {
+            db.set_status(ids[i], Played).unwrap();
+        }
+        assert_eq!(statuses(&db, &ids), [Played, Unplayed, Played, Unplayed, Played, Unplayed, Played]);
     }
 
     #[test]
