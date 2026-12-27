@@ -299,6 +299,13 @@ fullscreen and records no player state: the show keeps what mpv or VLC last save
 `set_status(episode_id, status)` is always available for manual override.
 No usable player → `AppError::Player` naming every place checked, no state change.
 
+**Copies.** When an episode becomes watched, by playback, DLNA or hand, every other file with the
+same show, season and number becomes watched too, a missing one in `prev_status`. Each copy's change
+is published as its own record. Marking an episode unwatched by hand clears all its copies; a playback
+stopped part-way changes only the file that played. Specials, files naming a year of another version,
+and files folded in from a title that says something else share a number without being copies, and are
+left alone.
+
 ### Choosing the player
 
 `player_backend` is `auto` (the default, and what any missing or unknown value means), or one

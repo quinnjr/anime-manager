@@ -237,6 +237,12 @@ season's episodes by number (`lib/episodes.ts`). That grouping is not cosmetic: 
 brings every rip together, so one season legitimately holds eleven files all calling themselves
 episode 1. The row acts on whichever copy carries real progress, and the rest sit behind it.
 
+Watching one copy watches them all: `db.set_status(Played)` marks and publishes every file in
+`copies_of`. Only `db.judge` (the `set_status` command, a mark made by hand) carries `Unplayed` to
+the copies, because playback writes `Unplayed` for any run stopped part-way. `copies_of` leaves out
+specials, remakes and folded-in films, as `settle_streamed` does: they share numbers without being
+the same episode.
+
 `llm::inspect_show` sends the whole show in one request — every file with the season and episode
 it currently sits under — rather than folder by folder. Only a whole-show view can move an
 episode between seasons or tell that two files are the same episode, which is the point of it.
