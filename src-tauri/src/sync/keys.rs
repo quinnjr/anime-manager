@@ -19,6 +19,9 @@ pub enum SyncKey {
     TorrentPrefs { title: String },
     Rss { label: String },
     Setting { name: String },
+    /// An episode watched on a streaming service. Keyed on the show, not on a library path:
+    /// there is no file.
+    Streamed { title: String, season: u32, number: u32, service: String },
 }
 
 /// Settings that follow the user between machines. Anything machine-specific
@@ -47,6 +50,9 @@ impl SyncKey {
             SyncKey::TorrentPrefs { title } => vec!["tprefs".into(), title.as_str().into()],
             SyncKey::Rss { label } => vec!["rss".into(), label.as_str().into()],
             SyncKey::Setting { name } => vec!["set".into(), name.as_str().into()],
+            SyncKey::Streamed { title, season, number, service } => {
+                vec!["stream".into(), title.as_str().into(), (*season).into(), (*number).into(), service.as_str().into()]
+            }
         };
         serde_json::to_string(&v).expect("a vec of json values always serialises")
     }
@@ -58,6 +64,7 @@ impl SyncKey {
         let st = |i: usize| a.get(i).and_then(Value::as_str).map(str::to_string);
         let tag = a.first()?.as_str()?;
         let arity = match tag {
+            "stream" => 5,
             "ep" | "ov" | "season" => 3,
             "match" | "title" | "tlink" | "tbatch" | "tprefs" | "rss" | "set" => 2,
             _ => return None,
@@ -79,6 +86,12 @@ impl SyncKey {
             "tprefs" => SyncKey::TorrentPrefs { title: st(1)? },
             "rss" => SyncKey::Rss { label: st(1)? },
             "set" => SyncKey::Setting { name: st(1)? },
+            "stream" => SyncKey::Streamed {
+                title: st(1)?,
+                season: u32::try_from(a[2].as_u64()?).ok()?,
+                number: u32::try_from(a[3].as_u64()?).ok()?,
+                service: st(4)?,
+            },
             _ => return None,
         })
     }

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anime_manager_lib::db::{run_scan, Db};
-use anime_manager_lib::models::{EpisodeStatus, MetadataHit, ParseOverride};
+use anime_manager_lib::models::{EpisodeStatus, MetadataHit, ParseOverride, ShowSort, StreamedGroup, WatchedEpisode};
 use anime_manager_lib::sync::keys::SyncKey;
 use anime_manager_lib::sync::{self, folder, store, SyncRuntime};
 use rusqlite::{params, OptionalExtension};
@@ -139,6 +139,7 @@ impl Machine {
             title_english: None,
             cover_url: None,
             episodes: Some(12),
+            year: None,
         };
         self.db.set_anilist(self.show_id(title).unwrap(), &hit).unwrap();
     }
@@ -667,4 +668,584 @@ fn another_machine_writing_this_machines_file_is_reported() {
     a.round();
     let err = a.rt.error.clone().expect("clone reported");
     assert!(err.contains("was the database copied"), "{err}");
+}
+
+fn streamed(title: &str, numbers: &[u32]) -> StreamedGroup {
+    StreamedGroup {
+        title: title.into(),
+        season: 1,
+        show: None,
+        hit: None,
+        episodes: numbers.iter().map(|&number| WatchedEpisode { number, title: None, watched_at: Some(7) }).collect(),
+    }
+}
+
+#[test]
+fn a_streamed_show_travels_with_its_match_and_so_does_its_removal() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &SHOW);
+    let mut b = Machine::joined(s.path(), "dev-b", &SHOW);
+    a.db.add_streamed("Crunchyroll", &[streamed("Frieren", &[1, 2])]).unwrap();
+    a.match_show("Frieren", 42);
+    a.round();
+    b.round();
+    // No file on B names this show, so the record itself has to create it.
+    let id = b.show_id("Frieren").unwrap();
+    assert_eq!(b.db.get_show(id).unwrap().streamed.len(), 2);
+    assert_eq!(b.anilist_id("Frieren"), Some(42));
+    b.scan();
+    assert!(b.show_id("Frieren").is_some());
+
+    for n in [1, 2] {
+        a.db.remove_streamed(a.show_id("Frieren").unwrap(), 1, n, None).unwrap();
+    }
+    a.round();
+    b.round();
+    assert_eq!(b.show_titles(), ["Show"]);
+}
+
+#[test]
+fn joining_offers_streamed_history_made_before_sync() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &SHOW);
+    let mut b = Machine::new(s.path(), "dev-b", &SHOW);
+    b.scan();
+    b.db.add_streamed("Crunchyroll", &[streamed("Frieren", &[1])]).unwrap();
+    b.enable();
+    sync::join(&b.db, &mut b.rt).unwrap();
+    a.round();
+    assert!(a.show_id("Frieren").is_some());
+}
+
+#[test]
+fn streamed_folds_settle_on_every_machine() {
+    let s = share();
+    let files = ["Sousou no Frieren/Sousou no Frieren - 01.mkv"];
+    let mut a = Machine::joined(s.path(), "dev-a", &files);
+    // B holds none of the files, so for it both rows are streamed-only.
+    let mut b = Machine::joined(s.path(), "dev-b", &[]);
+    a.db.add_streamed("Crunchyroll", &[streamed("Frieren", &[1, 2])]).unwrap();
+    a.match_show("Frieren", 42);
+    a.round();
+    b.round();
+    a.match_show("Sousou no Frieren", 42);
+    a.db.merge_duplicate_shows().unwrap();
+    for _ in 0..3 {
+        for m in [&mut a, &mut b] {
+            m.round();
+            m.scan();
+            m.db.merge_duplicate_shows().unwrap();
+        }
+    }
+    // With no file of it, B keeps the title the records carry; either way it is one show.
+    for (m, title) in [(&a, "Sousou no Frieren"), (&b, "Frieren")] {
+        assert_eq!(m.show_titles(), [title], "{}", m.id);
+        let id = m.show_id(title).unwrap();
+        assert_eq!(m.db.get_show(id).unwrap().streamed.len(), 2, "{}", m.id);
+        assert_eq!(m.db.list_shows("", ShowSort::Title).unwrap()[0].streamed_count, 2, "{}", m.id);
+    }
+    assert_eq!(a.status(files[0]), "played");
+    assert_eq!(a.all_stamps(), b.all_stamps());
+}
+
+#[test]
+fn machines_holding_files_under_different_titles_do_not_fight_over_streamed_records() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &["Sousou no Frieren/Sousou no Frieren - 01.mkv"]);
+    let mut b = Machine::joined(s.path(), "dev-b", &["Frieren/Frieren - 01.mkv"]);
+    a.match_show("Sousou no Frieren", 42);
+    b.match_show("Frieren", 42);
+    a.db.add_streamed("Crunchyroll", &[streamed("Sousou no Frieren", &[1, 2])]).unwrap();
+    let settle = |a: &mut Machine, b: &mut Machine| {
+        for _ in 0..3 {
+            for m in [&mut *a, &mut *b] {
+                m.round();
+                m.db.merge_duplicate_shows().unwrap();
+                m.db.settle_streamed().unwrap();
+            }
+        }
+        a.all_stamps()
+    };
+    let before = settle(&mut a, &mut b);
+    assert_eq!(settle(&mut a, &mut b), before, "nothing is re-stamped once both have read it");
+    assert_eq!(b.all_stamps(), before);
+    for (m, title) in [(&a, "Sousou no Frieren"), (&b, "Frieren")] {
+        assert_eq!(m.show_titles(), [title]);
+        assert_eq!(m.db.get_show(m.show_id(title).unwrap()).unwrap().streamed.len(), 2);
+    }
+    // Forgotten where it is filed under the other name, it goes from both.
+    b.db.remove_streamed(b.show_id("Frieren").unwrap(), 1, 2, None).unwrap();
+    settle(&mut a, &mut b);
+    assert_eq!(a.db.get_show(a.show_id("Sousou no Frieren").unwrap()).unwrap().streamed.len(), 1);
+}
+
+#[test]
+fn an_import_does_not_replace_a_match_made_on_another_machine() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &["Foo/Foo - 01.mkv"]);
+    let mut b = Machine::joined(s.path(), "dev-b", &SHOW);
+    a.match_show("Foo", 5);
+    a.round();
+    b.round();
+    let mut g = streamed("Foo", &[1]);
+    g.hit = Some(MetadataHit {
+        id: 9, source: "anilist".into(), title_romaji: "Foo".into(), title_english: None, cover_url: None, episodes: None, year: None
+    });
+    b.db.add_streamed("AniList", &[g]).unwrap();
+    assert_eq!(b.anilist_id("Foo"), Some(5));
+    b.round();
+    a.round();
+    assert_eq!(a.anilist_id("Foo"), Some(5));
+}
+
+#[test]
+fn streamed_records_that_arrive_mark_the_files_here_at_once() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &SHOW);
+    let mut b = Machine::joined(s.path(), "dev-b", &["Foo/Foo - 01.mkv"]);
+    a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+    a.round();
+    b.round();
+    assert_eq!(b.status("Foo/Foo - 01.mkv"), "played");
+}
+
+#[test]
+fn streaming_records_stored_by_an_older_version_are_applied() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &SHOW);
+    let mut b = Machine::joined(s.path(), "dev-b", &SHOW);
+    a.db.add_streamed("Crunchyroll", &[streamed("Frieren", &[1])]).unwrap();
+    a.round();
+    // The older version merged the record and had no table to apply it to.
+    let key = SyncKey::Streamed { title: "Frieren".into(), season: 1, number: 1, service: "Crunchyroll".into() };
+    let record = a.db.with(|c| store::get(c, &key)).unwrap().unwrap();
+    b.db.with(|c| store::merge_remote(c, &record)).unwrap();
+    b.rt = SyncRuntime::default();
+    b.round();
+    assert!(b.show_id("Frieren").is_some());
+}
+
+#[test]
+fn a_rename_and_a_rematch_reach_a_machine_that_folded_the_other_way() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &["Sousou no Frieren/Sousou no Frieren - 01.mkv"]);
+    let mut b = Machine::joined(s.path(), "dev-b", &[]);
+    a.db.add_streamed("Crunchyroll", &[streamed("Frieren", &[1])]).unwrap();
+    a.match_show("Frieren", 42);
+    a.match_show("Sousou no Frieren", 42);
+    a.db.merge_duplicate_shows().unwrap();
+    for _ in 0..2 { a.round(); b.round(); }
+    let (on_a, on_b) = (a.show_id("Sousou no Frieren").unwrap(), b.show_id("Frieren").unwrap());
+    a.db.set_title_override(on_a, Some("Mine")).unwrap();
+    a.round();
+    b.round();
+    assert_eq!(b.db.get_show(on_b).unwrap().display_title, "Mine");
+    b.match_show("Frieren", 43);
+    b.round();
+    a.round();
+    assert_eq!(a.anilist_id("Sousou no Frieren"), Some(43));
+}
+
+#[test]
+fn an_import_with_sync_off_does_not_outrank_the_shares_match() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &["Foo/Foo - 01.mkv"]);
+    let mut b = Machine::joined(s.path(), "dev-b", &SHOW);
+    a.match_show("Foo", 5);
+    a.round();
+    b.round();
+    b.db.set_setting("sync_enabled", "0").unwrap();
+    let mut g = streamed("Foo", &[1]);
+    g.hit = Some(MetadataHit {
+        id: 9, source: "anilist".into(), title_romaji: "Foo".into(), title_english: None, cover_url: None, episodes: None, year: None
+    });
+    b.db.add_streamed("AniList", &[g]).unwrap();
+    b.enable();
+    sync::join(&b.db, &mut b.rt).unwrap();
+    a.round();
+    assert_eq!((a.anilist_id("Foo"), b.anilist_id("Foo")), (Some(5), Some(5)));
+}
+
+#[test]
+fn a_correction_takes_the_streamed_mark_off_on_every_machine() {
+    let s = share();
+    let files = ["Sousou no Frieren/Sousou no Frieren - 01.mkv"];
+    let mut a = Machine::joined(s.path(), "dev-a", &files);
+    let mut b = Machine::joined(s.path(), "dev-b", &files);
+    // Marked by a fold on each machine, so no episode record says so.
+    a.db.add_streamed("Crunchyroll", &[streamed("Frieren", &[1])]).unwrap();
+    a.match_show("Frieren", 42);
+    a.match_show("Sousou no Frieren", 42);
+    a.db.merge_duplicate_shows().unwrap();
+    for _ in 0..2 { a.round(); b.round(); }
+    assert_eq!((a.status(files[0]), b.status(files[0])), ("played".into(), "played".into()));
+
+    let path: String = a.db.with(|c| Ok(c.query_row("SELECT path FROM episodes", [], |r| r.get(0))?)).unwrap();
+    let title = "Sousou no Frieren";
+    a.db.set_override(&ParseOverride {
+        path: path.clone(), title: title.into(), season: 2, number: 1, kind: "episode".into(), source: "llm".into(),
+    }).unwrap();
+    a.db.reassign_episode(&path, title, 2, 1, None).unwrap();
+    for _ in 0..2 {
+        for m in [&mut a, &mut b] { m.round(); m.scan(); }
+    }
+    assert_eq!((a.status(files[0]), b.status(files[0])), ("unplayed".into(), "unplayed".into()));
+}
+
+#[test]
+fn an_imported_mark_comes_off_whichever_machine_corrects_the_file() {
+    const FILE: &str = "Foo/Foo - 01.mkv";
+    // (the correction is made on B, it arrives by override and scan alone, imported before joining)
+    for (on_b, scan_only, before) in [(true, false, false), (false, true, false), (true, false, true), (false, false, false)] {
+        let s = share();
+        let mut a = Machine::new(s.path(), "dev-a", &[FILE]);
+        a.scan();
+        assert_eq!(folder::prepare(s.path(), true), folder::FolderState::Ready);
+        if before {
+            a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+        }
+        a.enable();
+        sync::join(&a.db, &mut a.rt).unwrap();
+        let mut b = Machine::joined(s.path(), "dev-b", &[FILE]);
+        if !before {
+            a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+        }
+        for _ in 0..2 { a.round(); b.round(); }
+        assert_eq!((a.status(FILE), b.status(FILE)), ("played".into(), "played".into()));
+        let m = if on_b { &b } else { &a };
+        let path: String = m.db.with(|c| Ok(c.query_row("SELECT path FROM episodes", [], |r| r.get(0))?)).unwrap();
+        m.db.set_override(&ParseOverride {
+            path: path.clone(), title: "Foo".into(), season: 2, number: 1, kind: "episode".into(), source: "llm".into(),
+        }).unwrap();
+        if !scan_only {
+            m.db.reassign_episode(&path, "Foo", 2, 1, None).unwrap();
+        }
+        for _ in 0..3 {
+            for m in [&mut a, &mut b] { m.round(); m.scan(); }
+        }
+        assert_eq!((a.status(FILE), b.status(FILE)), ("unplayed".into(), "unplayed".into()), "{on_b} {scan_only} {before}");
+    }
+}
+
+#[test]
+fn clearing_a_title_reaches_a_machine_that_folded_the_other_way() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &["Sousou no Frieren/Sousou no Frieren - 01.mkv"]);
+    let mut b = Machine::joined(s.path(), "dev-b", &[]);
+    a.db.add_streamed("Crunchyroll", &[streamed("Frieren", &[1])]).unwrap();
+    a.match_show("Frieren", 42);
+    a.match_show("Sousou no Frieren", 42);
+    a.db.merge_duplicate_shows().unwrap();
+    for _ in 0..2 { a.round(); b.round(); }
+    let (on_a, on_b) = (a.show_id("Sousou no Frieren").unwrap(), b.show_id("Frieren").unwrap());
+    a.db.set_title_override(on_a, Some("Mine")).unwrap();
+    a.round();
+    b.round();
+    b.db.set_title_override(on_b, None).unwrap();
+    b.round();
+    a.round();
+    assert_ne!(a.db.get_show(on_a).unwrap().display_title, "Mine");
+}
+
+#[test]
+fn a_crash_while_replaying_a_streamed_file_unwatches_it_nowhere() {
+    let s = share();
+    const FILE: &str = "Foo/Foo - 01.mkv";
+    let mut a = Machine::joined(s.path(), "dev-a", &[FILE]);
+    let mut b = Machine::joined(s.path(), "dev-b", &[FILE]);
+    a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+    a.round();
+    b.round();
+    let id = a.ep_id(FILE);
+    a.db.set_status(id, EpisodeStatus::Playing).unwrap();
+    a.db.set_position(id, 0.0, None).unwrap();
+    a.db.reset_playing().unwrap();
+    for _ in 0..2 { a.round(); b.round(); }
+    assert_eq!((a.status(FILE), b.status(FILE)), ("played".into(), "played".into()));
+}
+
+#[test]
+fn a_folded_names_old_match_never_outranks_the_shows_own() {
+    const FILE: &str = "Sousou no Frieren/Sousou no Frieren - 01.mkv";
+    let folded = |m: &Machine, id: i64| {
+        m.db.add_streamed("Crunchyroll", &[streamed("Frieren", &[1])]).unwrap();
+        m.match_show("Frieren", id);
+        m.db.merge_duplicate_shows().unwrap();
+        assert!(m.show_id("Frieren").is_none());
+    };
+    // A newcomer with another match, folded before it joined.
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &[FILE]);
+    a.match_show("Sousou no Frieren", 5);
+    a.round();
+    let mut b = Machine::new(s.path(), "dev-b", &[FILE]);
+    b.scan();
+    b.match_show("Sousou no Frieren", 7);
+    folded(&b, 7);
+    b.enable();
+    sync::join(&b.db, &mut b.rt).unwrap();
+    for _ in 0..3 {
+        for m in [&mut a, &mut b] { m.round(); m.scan(); m.db.merge_duplicate_shows().unwrap(); }
+    }
+    for m in [&a, &b] {
+        assert_eq!((m.anilist_id("Sousou no Frieren"), m.show_id("Frieren")), (Some(5), None));
+        assert_eq!(m.status(FILE), "played");
+    }
+
+    // A re-match made elsewhere before this machine folded, read only afterwards.
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &[FILE]);
+    let mut b = Machine::joined(s.path(), "dev-b", &[FILE]);
+    a.match_show("Sousou no Frieren", 5);
+    a.round();
+    b.round();
+    b.match_show("Sousou no Frieren", 7);
+    b.round();
+    folded(&a, 5);
+    a.round();
+    assert_eq!(a.anilist_id("Sousou no Frieren"), Some(7));
+}
+
+#[test]
+fn a_fold_keeps_the_survivors_title_whatever_the_other_once_had() {
+    let s = share();
+    let mut a = Machine::joined(s.path(), "dev-a", &["Sousou no Frieren/Sousou no Frieren - 01.mkv"]);
+    a.db.add_streamed("Crunchyroll", &[streamed("Frieren", &[1])]).unwrap();
+    let (files, other) = (a.show_id("Sousou no Frieren").unwrap(), a.show_id("Frieren").unwrap());
+    a.db.set_title_override(files, Some("Mine")).unwrap();
+    a.db.set_title_override(other, Some("x")).unwrap();
+    a.db.set_title_override(other, None).unwrap();
+    a.match_show("Frieren", 42);
+    a.match_show("Sousou no Frieren", 42);
+    a.db.merge_duplicate_shows().unwrap();
+    a.scan();
+    a.round();
+    assert_eq!(a.db.get_show(files).unwrap().display_title, "Mine");
+}
+
+#[test]
+fn unwatched_set_before_joining_outlives_the_streaming_record() {
+    let s = share();
+    const FILE: &str = "Foo/Foo - 01.mkv";
+    let mut a = Machine::new(s.path(), "dev-a", &[FILE]);
+    a.scan();
+    assert_eq!(folder::prepare(s.path(), true), folder::FolderState::Ready);
+    a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+    a.db.set_status(a.ep_id(FILE), EpisodeStatus::Unplayed).unwrap();
+    a.enable();
+    sync::join(&a.db, &mut a.rt).unwrap();
+    let mut b = Machine::joined(s.path(), "dev-b", &[FILE]);
+    for _ in 0..3 {
+        for m in [&mut a, &mut b] { m.round(); m.scan(); }
+    }
+    assert_eq!((a.status(FILE), b.status(FILE)), ("unplayed".into(), "unplayed".into()));
+}
+
+#[test]
+fn a_forgotten_episode_stays_watched_for_machines_that_join_later() {
+    let s = share();
+    const FILE: &str = "Foo/Foo - 01.mkv";
+    let mut a = Machine::joined(s.path(), "dev-a", &[FILE]);
+    a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+    a.round();
+    let show = a.show_id("Foo").unwrap();
+    a.db.remove_streamed(show, 1, 1, None).unwrap();
+    a.scan();
+    a.round();
+    let mut c = Machine::joined(s.path(), "dev-c", &[FILE]);
+    c.round();
+    assert_eq!((a.status(FILE), c.status(FILE)), ("played".into(), "played".into()));
+}
+
+#[test]
+fn a_rematch_under_a_folded_name_reaches_a_machine_that_folds_later() {
+    let s = share();
+    let files = ["X/X - 01.mkv", "X/X - 02.mkv", "Y/Y - 03.mkv"];
+    let mut a = Machine::joined(s.path(), "dev-a", &files);
+    let mut b = Machine::joined(s.path(), "dev-b", &files);
+    a.db.add_streamed("Crunchyroll", &[streamed("Y", &[3])]).unwrap();
+    a.match_show("X", 1);
+    a.match_show("Y", 1);
+    a.db.merge_duplicate_shows().unwrap();
+    a.round();
+    // Within one millisecond neither edit is the later one.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    b.match_show("Y", 2);
+    b.round();
+    assert!(b.show_id("Y").is_some(), "its own match keeps Y apart until a scan moves the file");
+    for _ in 0..4 {
+        for m in [&mut b, &mut a] { m.round(); m.scan(); }
+    }
+    assert_eq!((a.anilist_id("X"), b.anilist_id("X")), (Some(2), Some(2)));
+}
+
+#[test]
+fn forgetting_while_the_file_is_away_still_tells_the_others() {
+    let s = share();
+    let files = ["Foo/Foo - 01.mkv", "Foo/Foo - 02.mkv"];
+    let mut a = Machine::joined(s.path(), "dev-a", &files);
+    a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+    a.round();
+    let path = a.abs(files[0]);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    a.scan();
+    assert_eq!(a.status(files[0]), "missing");
+    a.db.remove_streamed(a.show_id("Foo").unwrap(), 1, 1, None).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    a.scan();
+    a.round();
+    let mut c = Machine::joined(s.path(), "dev-c", &files);
+    c.round();
+    assert_eq!((a.status(files[0]), c.status(files[0])), ("played".into(), "played".into()));
+}
+
+#[test]
+fn a_loose_match_is_loose_everywhere_until_the_user_confirms_it() {
+    let s = share();
+    const FILE: &str = "Made in Abyss Movie/Made in Abyss Movie - 01.mkv";
+    const FILM: &str = "Made in Abyss Movie";
+    let mut a = Machine::joined(s.path(), "dev-a", &[FILE]);
+    let mut b = Machine::joined(s.path(), "dev-b", &[FILE]);
+    let entry = MetadataHit {
+        id: 42, source: "anilist".into(), title_romaji: "Made in Abyss".into(), title_english: None, cover_url: None, episodes: None, year: None
+    };
+    a.db.set_auto_match(a.show_id(FILM).unwrap(), &entry).unwrap();
+    let mut g = streamed("Made in Abyss", &[1]);
+    g.hit = Some(entry.clone());
+    a.db.add_streamed("AniList", &[g]).unwrap();
+    for _ in 0..3 {
+        for m in [&mut a, &mut b] { m.round(); m.scan(); m.db.merge_duplicate_shows().unwrap(); }
+    }
+    for m in [&a, &b] {
+        assert_eq!(m.status(FILE), "unplayed");
+        assert!(m.show_id("Made in Abyss").is_some());
+    }
+    let id = b.show_id(FILM).unwrap();
+    b.db.set_anilist(id, &entry).unwrap();
+    b.db.fold_rematched(id, &entry).unwrap();
+    for _ in 0..3 {
+        for m in [&mut b, &mut a] { m.round(); m.scan(); }
+    }
+    assert_eq!((a.status(FILE), b.status(FILE)), ("played".into(), "played".into()));
+}
+
+#[test]
+fn a_loose_match_arriving_alone_does_not_file_a_film_on_its_series() {
+    let s = share();
+    const FILM: &str = "Made in Abyss Movie";
+    const SERIES: &str = "Made in Abyss/Made in Abyss - 01.mkv";
+    let mut a = Machine::joined(s.path(), "dev-a", &["Made in Abyss Movie/Made in Abyss Movie - 01.mkv"]);
+    let mut b = Machine::joined(s.path(), "dev-b", &[SERIES]);
+    let entry = MetadataHit {
+        id: 42, source: "anilist".into(), title_romaji: "Made in Abyss".into(), title_english: None, cover_url: None, episodes: None, year: None
+    };
+    let film = a.show_id(FILM).unwrap();
+    a.db.set_auto_match(film, &entry).unwrap();
+    b.db.set_anilist(b.show_id("Made in Abyss").unwrap(), &entry).unwrap();
+    a.db.add_streamed("Netflix", &[streamed(FILM, &[1])]).unwrap();
+    a.round();
+    b.round();
+    b.scan();
+    assert_eq!(b.status(SERIES), "unplayed");
+    assert!(b.show_id(FILM).is_some());
+    a.db.set_anilist(film, &MetadataHit { id: 99, ..entry }).unwrap();
+    a.round();
+    b.round();
+    assert_eq!((b.anilist_id("Made in Abyss"), b.anilist_id(FILM)), (Some(42), Some(99)));
+}
+
+#[test]
+fn the_default_a_rename_publishes_does_not_undo_a_streamed_mark() {
+    let s = share();
+    let a = Machine::joined(s.path(), "dev-a", &SHOW);
+    let id = a.ep_id(SHOW[0]);
+    a.db.with(|c| {
+        let v = store::episode_value(c, id)?.unwrap().1;
+        store::record_local(c, &ep_key(SHOW[0]), Some(v)).map(|_| ())
+    }).unwrap();
+    let show = SHOW[0].split('/').next().unwrap();
+    a.db.add_streamed("Crunchyroll", &[streamed(show, &[1])]).unwrap();
+    assert_eq!(a.status(SHOW[0]), "played");
+    a.db.set_status(id, EpisodeStatus::Playing).unwrap();
+    a.db.restore_status(id, EpisodeStatus::Played).unwrap();
+    assert_eq!(a.status(SHOW[0]), "played");
+    a.db.set_status(id, EpisodeStatus::Unplayed).unwrap();
+    a.db.with(|c| anime_manager_lib::sync::apply::apply_for_episode(c, id)).unwrap();
+    assert_eq!(a.status(SHOW[0]), "unplayed");
+}
+
+#[test]
+fn forgetting_on_a_machine_without_the_file_still_tells_later_ones() {
+    let s = share();
+    const FILE: &str = "Foo/Foo - 01.mkv";
+    let mut a = Machine::joined(s.path(), "dev-a", &[]);
+    let mut b = Machine::joined(s.path(), "dev-b", &[FILE]);
+    a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+    a.round();
+    b.round();
+    assert_eq!(b.status(FILE), "played");
+    a.db.remove_streamed(a.show_id("Foo").unwrap(), 1, 1, None).unwrap();
+    a.round();
+    b.round();
+    b.round();
+    let c = Machine::joined(s.path(), "dev-c", &[FILE]);
+    assert_eq!((b.status(FILE), c.status(FILE)), ("played".into(), "played".into()));
+    let stamps = b.all_stamps();
+    b.round();
+    assert_eq!(b.all_stamps(), stamps);
+}
+
+#[test]
+fn forgetting_before_a_scan_does_not_keep_a_mark_a_correction_takes_off() {
+    const FILE: &str = "Foo/Foo - 01.mkv";
+    for forget_on_b in [false, true] {
+        let s = share();
+        let mut a = Machine::joined(s.path(), "dev-a", &[FILE]);
+        let mut b = Machine::joined(s.path(), "dev-b", &[FILE]);
+        a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+        a.round();
+        b.round();
+        assert_eq!(b.status(FILE), "played");
+        a.db.set_override(&ParseOverride {
+            path: a.abs(FILE), title: "Foo".into(), season: 2, number: 1, kind: "episode".into(), source: "user".into(),
+        }).unwrap();
+        a.scan();
+        assert_eq!(a.status(FILE), "unplayed");
+        let forget = |m: &Machine| m.db.remove_streamed(m.show_id("Foo").unwrap(), 1, 1, None).unwrap();
+        if !forget_on_b { forget(&a); }
+        a.round();
+        b.round();
+        if forget_on_b { forget(&b); }
+        for _ in 0..3 {
+            for m in [&mut b, &mut a] { m.round(); m.scan(); }
+        }
+        assert_eq!((a.status(FILE), b.status(FILE)), ("unplayed".into(), "unplayed".into()), "{forget_on_b}");
+    }
+}
+
+#[test]
+fn unwatched_before_joining_counts_whenever_the_history_comes() {
+    const FILE: &str = "Foo/Foo - 01.mkv";
+    for import_first in [false, true] {
+        let s = share();
+        let mut a = Machine::joined(s.path(), "dev-a", &[FILE]);
+        if import_first {
+            a.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+            a.round();
+        }
+        let mut b = Machine::new(s.path(), "dev-b", &[FILE]);
+        b.scan();
+        b.watch(FILE);
+        b.db.set_status(b.ep_id(FILE), EpisodeStatus::Unplayed).unwrap();
+        b.enable();
+        sync::join(&b.db, &mut b.rt).unwrap();
+        if !import_first {
+            b.db.add_streamed("Crunchyroll", &[streamed("Foo", &[1])]).unwrap();
+        }
+        for _ in 0..3 {
+            for m in [&mut b, &mut a] { m.round(); m.scan(); }
+        }
+        assert_eq!((a.status(FILE), b.status(FILE)), ("unplayed".into(), "unplayed".into()), "{import_first}");
+    }
 }

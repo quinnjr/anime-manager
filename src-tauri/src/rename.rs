@@ -472,6 +472,7 @@ mod tests {
             title_english: None,
             cover_url: Some("https://img/x.jpg".into()),
             episodes: Some(28),
+            year: None,
         };
         db.set_anilist(id, &hit).unwrap();
         assert_eq!(

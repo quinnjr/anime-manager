@@ -61,6 +61,46 @@ fn show_id(c: &Connection, title: &str) -> Result<Option<i64>> {
     Ok(c.query_row("SELECT id FROM shows WHERE parsed_title = ?1", [title], |r| r.get(0)).optional()?)
 }
 
+/// The show called `title`, or the one that title's streaming history was folded into.
+fn named_show(c: &Connection, title: &str) -> Result<Option<i64>> {
+    if let Some(id) = show_id(c, title)? {
+        return Ok(Some(id));
+    }
+    Ok(c.query_row("SELECT show_id FROM streamed_episodes WHERE origin = ?1 LIMIT 1", [title], |r| r.get(0)).optional()?)
+}
+
+/// A show that absorbed others has a match and title record under each name, since another
+/// machine may know it by any of them. The latest is the decision, in whatever order they arrive,
+/// but a name's record counts only if it came after that name was folded in: before, it was about
+/// a show of its own. A null match under an absorbed name means nobody has decided; a null title
+/// was cleared by hand. None when there is no decision about this show.
+fn newest(c: &Connection, id: i64, r: &Record, key: impl Fn(String) -> SyncKey) -> Result<Option<Record>> {
+    let own: String = c.query_row("SELECT parsed_title FROM shows WHERE id = ?1", [id], |r| r.get(0))?;
+    let own_key = key(own);
+    let mut all: Vec<Record> = store::get(c, &own_key)?.into_iter().collect();
+    if r.key == own_key.encode() {
+        all.push(r.clone());
+    }
+    let title = matches!(own_key, SyncKey::ShowTitleOverride { .. });
+    for name in store::folded_titles(c, id)? {
+        let alias = key(name.clone());
+        let since: bool = c.query_row(
+            "SELECT COALESCE((SELECT seq FROM sync_records WHERE key = ?1), 0)
+                  > (SELECT COALESCE(MAX(folded_seq), 0) FROM streamed_episodes WHERE origin = ?2)",
+            params![alias.encode(), name],
+            |r| r.get(0),
+        )?;
+        all.extend(store::get(c, &alias)?.filter(|x| since && (title || x.value.is_some())));
+    }
+    let best = all.into_iter().max_by(|a, b| a.stamp.cmp(&b.stamp));
+    // A decision that arrived under an absorbed name is about this show. A machine that folds
+    // later reads only the show's own record, so it goes there too, under the stamp it has.
+    if let Some(b) = best.as_ref().filter(|b| b.key != own_key.encode()) {
+        store::merge_remote(c, &Record { key: own_key.encode(), value: b.value.clone(), stamp: b.stamp.clone() })?;
+    }
+    Ok(best)
+}
+
 /// Apply one stored record to live tables with direct SQL (never through publishing Db methods).
 pub fn apply(c: &Connection, r: &Record) -> Result<Applied> {
     let Some(key) = SyncKey::parse(&r.key) else { return NOTHING };
@@ -87,12 +127,14 @@ pub fn apply(c: &Connection, r: &Record) -> Result<Applied> {
             apply_override(c, &path, v)
         }
         SyncKey::ShowMatch { title } => {
-            let Some(id) = show_id(c, &title)? else { return NOTHING };
-            apply_match(c, id, v)
+            let Some(id) = named_show(c, &title)? else { return NOTHING };
+            let Some(r) = newest(c, id, r, |title| SyncKey::ShowMatch { title })? else { return NOTHING };
+            apply_match(c, id, r.value.as_ref())
         }
         SyncKey::ShowTitleOverride { title } => {
-            let Some(id) = show_id(c, &title)? else { return NOTHING };
-            let Some(name) = optional_str(v) else { return NOTHING };
+            let Some(id) = named_show(c, &title)? else { return NOTHING };
+            let Some(r) = newest(c, id, r, |title| SyncKey::ShowTitleOverride { title })? else { return NOTHING };
+            let Some(name) = optional_str(r.value.as_ref()) else { return NOTHING };
             let n = c.execute(
                 "UPDATE shows SET user_title_override = ?2 WHERE id = ?1 AND user_title_override IS NOT ?2",
                 params![id, name],
@@ -144,6 +186,7 @@ pub fn apply(c: &Connection, r: &Record) -> Result<Applied> {
             Ok(Applied::changed(n))
         }
         SyncKey::Setting { name } => apply_setting(c, &name, v),
+        SyncKey::Streamed { title, season, number, service } => apply_streamed(c, &title, season, number, &service, v),
     }
 }
 
@@ -157,13 +200,19 @@ fn optional_str(v: Option<&Value>) -> Option<Option<&str>> {
 
 fn apply_episode(c: &Connection, id: i64, local: &str, show: i64, v: &Value) -> Result<Applied> {
     let Some(status @ ("played" | "unplayed")) = str_field(v, "status") else { return NOTHING };
+    // A rename publishes even an untouched file. That default is no judgement, so it does not undo
+    // what streaming history says; marking such a file unwatched by hand leaves a viewing time.
+    if store::is_untouched(v) && store::is_settled(c, id)? {
+        return NOTHING;
+    }
     let n = match local {
         // The local playback's exit writes and publishes its own, newer result.
         "playing" => 0,
         // The judgement waits in prev_status; the existing restore logic picks it up when the
         // file returns. `missing` is not `unplayed`.
         "missing" => c.execute(
-            "UPDATE episodes SET prev_status = ?2 WHERE id = ?1 AND prev_status IS NOT ?2",
+            "UPDATE episodes SET prev_status = ?2, settled_at = NULL
+             WHERE id = ?1 AND (prev_status IS NOT ?2 OR settled_at IS NOT NULL)",
             params![id, status],
         )?,
         _ => {
@@ -173,9 +222,11 @@ fn apply_episode(c: &Connection, id: i64, local: &str, show: i64, v: &Value) -> 
             let duration = v.get("duration_secs").and_then(Value::as_f64);
             let last = int_field(v, "last_played_at");
             c.execute(
-                "UPDATE episodes SET status = ?2, position_secs = ?3, duration_secs = ?4, last_played_at = ?5
+                "UPDATE episodes SET status = ?2, position_secs = ?3, duration_secs = ?4, last_played_at = ?5,
+                   settled_at = NULL
                  WHERE id = ?1 AND (status IS NOT ?2 OR position_secs IS NOT ?3
-                                    OR duration_secs IS NOT ?4 OR last_played_at IS NOT ?5)",
+                                    OR duration_secs IS NOT ?4 OR last_played_at IS NOT ?5
+                                    OR settled_at IS NOT NULL)",
                 params![id, status, position, duration, last],
             )?
         }
@@ -212,6 +263,14 @@ fn apply_override(c: &Connection, path: &str, v: Option<&Value>) -> Result<Appli
     Ok(Applied::changed(n))
 }
 
+/// Whether a match record is a loose one. A version that did not note this left it to be read off
+/// the titles.
+fn is_loose(title: &str, v: &Value) -> bool {
+    v.get("match_loose")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| str_field(v, "canonical_title").is_some_and(|c| crate::streaming::looks_loose(title, c)))
+}
+
 /// One statement either way, like `set_anilist`: auto-match is gated on `match_source`, so a
 /// half-applied match would drop the show out of matching for good.
 fn apply_match(c: &Connection, id: i64, v: Option<&Value>) -> Result<Applied> {
@@ -220,7 +279,7 @@ fn apply_match(c: &Connection, id: i64, v: Option<&Value>) -> Result<Applied> {
         // try again here as it would on the machine that published it.
         None => c.execute(
             "UPDATE shows SET anilist_id = NULL, match_source = NULL, canonical_title = NULL, cover_url = NULL,
-               cover_path = NULL, total_episodes = NULL, anilist_cleared = 0
+               cover_path = NULL, total_episodes = NULL, anilist_cleared = 0, match_loose = 0, start_year = NULL
              WHERE id = ?1 AND (anilist_id IS NOT NULL OR match_source IS NOT NULL OR canonical_title IS NOT NULL
                OR cover_url IS NOT NULL OR cover_path IS NOT NULL OR total_episodes IS NOT NULL
                OR anilist_cleared != 0)",
@@ -231,13 +290,17 @@ fn apply_match(c: &Connection, id: i64, v: Option<&Value>) -> Result<Applied> {
                 .get("anilist_cleared")
                 .and_then(|x| x.as_i64().or_else(|| x.as_bool().map(i64::from)))
                 .unwrap_or(0);
+            let title: String = c.query_row("SELECT parsed_title FROM shows WHERE id = ?1", [id], |r| r.get(0))?;
+            let loose = is_loose(&title, v);
             // The downloaded art is kept unless the match points at a different image.
             c.execute(
                 "UPDATE shows SET match_source = ?2, anilist_id = ?3, canonical_title = ?4, cover_url = ?5,
-                   total_episodes = ?6, anilist_cleared = ?7,
+                   total_episodes = ?6, anilist_cleared = ?7, match_loose = ?8,
+                   start_year = CASE WHEN match_source IS ?2 AND anilist_id IS ?3 THEN start_year ELSE NULL END,
                    cover_path = CASE WHEN cover_url IS ?5 THEN cover_path ELSE NULL END
                  WHERE id = ?1 AND (match_source IS NOT ?2 OR anilist_id IS NOT ?3 OR canonical_title IS NOT ?4
-                   OR cover_url IS NOT ?5 OR total_episodes IS NOT ?6 OR anilist_cleared IS NOT ?7)",
+                   OR cover_url IS NOT ?5 OR total_episodes IS NOT ?6 OR anilist_cleared IS NOT ?7
+                   OR match_loose IS NOT ?8)",
                 params![
                     id,
                     str_field(v, "match_source"),
@@ -245,7 +308,8 @@ fn apply_match(c: &Connection, id: i64, v: Option<&Value>) -> Result<Applied> {
                     str_field(v, "canonical_title"),
                     str_field(v, "cover_url"),
                     int_field(v, "total_episodes"),
-                    cleared
+                    cleared,
+                    loose
                 ],
             )?
         }
@@ -293,6 +357,90 @@ fn apply_batch(c: &Connection, info_hash: &str, v: Option<&Value>) -> Result<App
     Ok(Applied::changed(n))
 }
 
+/// The local show that streaming history recorded under `title` belongs to: the show of that name,
+/// else the one that name was folded into here, else (while syncing) the one sharing the provider
+/// entry another machine matched that name to.
+pub(crate) fn streamed_home(c: &Connection, title: &str) -> Result<Option<i64>> {
+    if let Some(id) = show_id(c, title)? {
+        return Ok(Some(id));
+    }
+    let folded = c
+        .query_row("SELECT show_id FROM streamed_episodes WHERE origin = ?1 LIMIT 1", [title], |r| r.get(0))
+        .optional()?;
+    if folded.is_some() || !store::enabled(c)? {
+        return Ok(folded);
+    }
+    let Some(v) = store::get(c, &SyncKey::ShowMatch { title: title.into() })?.and_then(|r| r.value) else {
+        return Ok(None);
+    };
+    if is_loose(title, &v) {
+        return Ok(None);
+    }
+    Ok(c.query_row(
+        "SELECT id FROM shows WHERE match_source = ?1 AND anilist_id = ?2 AND match_loose = 0 ORDER BY parsed_title LIMIT 1",
+        params![str_field(&v, "match_source"), int_field(&v, "anilist_id")],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+/// Apply what is already recorded about a show whose row was just made without a file. Returns
+/// whether its match has been decided (or cleared) somewhere. Does nothing while sync is off,
+/// for the reason `apply_for_episode` gives.
+pub(crate) fn apply_for_new_show(c: &Connection, title: &str) -> Result<bool> {
+    if !store::enabled(c)? {
+        return Ok(false);
+    }
+    let matched = SyncKey::ShowMatch { title: title.into() };
+    apply_key(c, &matched)?;
+    apply_key(c, &SyncKey::ShowTitleOverride { title: title.into() })?;
+    apply_key(c, &SyncKey::TorrentPrefs { title: title.into() })?;
+    apply_pins(c, title)?;
+    Ok(store::get(c, &matched)?.is_some_and(|r| r.value.is_some()))
+}
+
+/// Unlike every other show record this one creates the show: a streamed-only show has no file
+/// for a scan to find, so waiting for its row would lose it on every machine but the first.
+fn apply_streamed(c: &Connection, title: &str, season: u32, number: u32, service: &str, v: Option<&Value>) -> Result<Applied> {
+    let filed: Option<i64> = c
+        .query_row(
+            "SELECT show_id FROM streamed_episodes WHERE origin = ?1 AND season = ?2 AND number = ?3 AND service = ?4",
+            params![title, season, number, service],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(v) = v else {
+        let Some(id) = filed else { return NOTHING };
+        let n = c.execute(
+            "DELETE FROM streamed_episodes WHERE origin = ?1 AND season = ?2 AND number = ?3 AND service = ?4",
+            params![title, season, number, service],
+        )?;
+        crate::db::prune_show(c, id)?;
+        return Ok(Applied::show(id, n));
+    };
+    let id = match filed.map_or_else(|| streamed_home(c, title), |id| Ok(Some(id)))? {
+        Some(id) => id,
+        None => {
+            c.execute("INSERT INTO shows(parsed_title, created_at) VALUES (?1, ?2)", params![title, now()])?;
+            let id = c.last_insert_rowid();
+            apply_for_new_show(c, title)?;
+            id
+        }
+    };
+    // Filed under another show for the first time, by a match both already had.
+    let n = c.execute(
+        "INSERT INTO streamed_episodes(origin, show_id, season, number, service, title, watched_at, folded_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+           CASE WHEN ?1 = (SELECT parsed_title FROM shows WHERE id = ?2) THEN NULL
+                ELSE COALESCE((SELECT MAX(folded_seq) FROM streamed_episodes WHERE origin = ?1),
+                              (SELECT MAX(seq) FROM sync_records), 0) END)
+         ON CONFLICT(origin, season, number, service) DO UPDATE SET title = excluded.title, watched_at = excluded.watched_at
+         WHERE title IS NOT excluded.title OR watched_at IS NOT excluded.watched_at",
+        params![title, id, season, number, service, str_field(v, "title"), int_field(v, "watched_at")],
+    )?;
+    Ok(Applied::show(id, n))
+}
+
 /// Writes the row the way `set_setting_unpublished` does. Arming flags are the caller's: a
 /// changed endpoint or model only reports that its test no longer holds here.
 fn apply_setting(c: &Connection, name: &str, v: Option<&Value>) -> Result<Applied> {
@@ -336,6 +484,30 @@ fn apply_key(c: &Connection, key: &SyncKey) -> Result<()> {
     Ok(())
 }
 
+/// Apply the torrent pins, packs and feeds that name a show.
+fn apply_pins(c: &Connection, title: &str) -> Result<()> {
+    // Pins and feeds are keyed on hash and label, so the ones naming this show are found by
+    // value. An encoded key starts `["tag",`; `-` sorts right after `,`, so each tag is one
+    // range of the primary key rather than a scan of every record.
+    // The rows come back whole, so a scan does not re-read each record by key.
+    let mut st = c.prepare("SELECT key, value, stamp FROM sync_records WHERE key >= ?1 AND key < ?2 AND value IS NOT NULL")?;
+    for tag in ["tlink", "tbatch", "rss"] {
+        let lo = format!("[\"{tag}\",");
+        let hi = format!("[\"{tag}\"-");
+        let rows: Vec<(String, String, String)> =
+            st.query_map([&lo, &hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?;
+        for (key, value, stamp) in rows {
+            let (Ok(value), Some(stamp)) = (serde_json::from_str::<Value>(&value), super::clock::Stamp::parse(&stamp)) else {
+                continue;
+            };
+            if value.as_str().or_else(|| str_field(&value, "title")) == Some(title) {
+                apply(c, &Record { key, value: Some(value), stamp })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Called by upsert_episode after insert/update: applies the ep record for that path and the
 /// show, season, torrent-pin, prefs and rss records naming its show, so a first scan of a file
 /// already watched elsewhere shows it watched and arrives with its match and pins.
@@ -368,25 +540,7 @@ pub fn apply_for_episode(c: &Connection, episode_id: i64) -> Result<()> {
     ] {
         apply_key(c, &key)?;
     }
-    // Pins and feeds are keyed on hash and label, so the ones naming this show are found by
-    // value. An encoded key starts `["tag",`; `-` sorts right after `,`, so each tag is one
-    // range of the primary key rather than a scan of every record.
-    // The rows come back whole, so a scan does not re-read each record by key.
-    let mut st = c.prepare("SELECT key, value, stamp FROM sync_records WHERE key >= ?1 AND key < ?2 AND value IS NOT NULL")?;
-    for tag in ["tlink", "tbatch", "rss"] {
-        let lo = format!("[\"{tag}\",");
-        let hi = format!("[\"{tag}\"-");
-        let rows: Vec<(String, String, String)> =
-            st.query_map([&lo, &hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?;
-        for (key, value, stamp) in rows {
-            let (Ok(value), Some(stamp)) = (serde_json::from_str::<Value>(&value), super::clock::Stamp::parse(&stamp)) else {
-                continue;
-            };
-            if value.as_str().or_else(|| str_field(&value, "title")) == Some(title.as_str()) {
-                apply(c, &Record { key, value: Some(value), stamp })?;
-            }
-        }
-    }
+    apply_pins(c, &title)?;
     Ok(())
 }
 
@@ -713,7 +867,7 @@ mod tests {
         db.upsert_episode(&pn("Show", 1, 1), &rf("/lib/Show/1.mkv", 1, 1)).unwrap();
         let id = sid(&db, "Show");
         let hit = MetadataHit { id: 7, source: "kitsu".into(), title_romaji: "Show K".into(), title_english: None,
-            cover_url: Some("u".into()), episodes: Some(12) };
+            cover_url: Some("u".into()), episodes: Some(12), year: None };
         db.set_anilist(id, &hit).unwrap();
         db.set_cover_path(id, "/covers/1.jpg").unwrap();
         let cover = || db.with(|c| Ok(c.query_row("SELECT cover_path FROM shows WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))?)).unwrap();
@@ -812,7 +966,7 @@ mod tests {
         run_scan(&db, &mut |_| {}).unwrap();
         let id = sid(&db, "Bloom Into You");
         let hit = MetadataHit { id: 101, source: "anilist".into(), title_romaji: "Yagate Kimi ni Naru".into(),
-            title_english: Some("Bloom Into You".into()), cover_url: None, episodes: Some(13) };
+            title_english: Some("Bloom Into You".into()), cover_url: None, episodes: Some(13), year: None };
         db.set_anilist(id, &hit).unwrap();
 
         remote(&db, SyncKey::Override { library: "Anime".into(), relpath: "Yagate Kimi ni Naru/[Grp] Yagate Kimi ni Naru - 02 [1080p].mkv".into() },

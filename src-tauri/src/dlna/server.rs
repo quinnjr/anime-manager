@@ -50,6 +50,10 @@ pub fn browse_with_opts(
         "shows" => {
             let mut s = String::new();
             for c in db.list_shows("", ShowSort::Title)? {
+                // Streamed only: an empty folder on the TV, with nothing in it to play.
+                if c.episode_count == 0 && c.streamed_count > 0 {
+                    continue;
+                }
                 s.push_str(&format!("<container id=\"{}\" parentID=\"shows:0\" restricted=\"1\"><dc:title>{}</dc:title>{}</container>",
                     xml_escape(&encode_id("show", c.id)), xml_escape(&c.display_title),
                     cover_art_uri(c.cover_path.as_deref(), c.cover_url.as_deref(), base)
@@ -1431,6 +1435,7 @@ mod tests {
                 title_english: None,
                 cover_url: Some("https://img/x.jpg".into()),
                 episodes: None,
+                year: None,
             },
         )
         .unwrap();

@@ -1,10 +1,10 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { api, type MetadataHit, type MetadataSource } from '#lib/api.ts';
+  import { api, type MetadataHit, type MetadataSource, type ShowDetail } from '#lib/api.ts';
   import { toasts } from '#lib/stores/toasts.svelte.ts';
   import ModalShell from '#lib/components/ModalShell.svelte';
 
-  let { showId, initialQuery, open = $bindable(false), onDone }: { showId: number; initialQuery: string; open?: boolean; onDone: () => void } = $props();
+  let { showId, initialQuery, open = $bindable(false), onDone, busy: hold }: { showId: number; initialQuery: string; open?: boolean; onDone: (show: ShowDetail) => void; busy?: (on: boolean) => void } = $props();
   let query = $state('');
   let manualId = $state('');
   let hits = $state<MetadataHit[]>([]);
@@ -38,7 +38,13 @@
     finally { if (mine === searchGen) busy = false; }
   }
   async function pick(id: number | null, source: MetadataSource | null = null) {
-    try { await api.rematch(showId, id, source); open = false; onDone(); } catch (e) { toasts.error(e); }
+    hold?.(true);
+    try {
+      const show = await api.rematch(showId, id, source);
+      hold?.(false);
+      open = false;
+      onDone(show);
+    } catch (e) { hold?.(false); toasts.error(e); }
   }
 
   function close() { open = false; }

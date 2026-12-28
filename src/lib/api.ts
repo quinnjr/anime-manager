@@ -16,8 +16,29 @@ export interface ShowDetail {
   id: number; parsed_title: string; display_title: string; canonical_title: string | null;
   anilist_id: number | null; match_source: MetadataSource | null;
   cover_url: string | null; cover_path: string | null; total_episodes: number | null;
-  user_title_override: string | null; seasons: SeasonDetail[];
+  user_title_override: string | null; seasons: SeasonDetail[]; streamed: StreamedEpisode[];
 }
+/** One episode watched on a streaming service rather than from a file. */
+export interface StreamedEpisode { season: number; number: number; service: string; title: string | null; watched_at: number | null }
+export interface WatchedEpisode { number: number; title: string | null; watched_at: number | null }
+/** An episode a source named without numbering. */
+export interface NamedEpisode { title: string; watched_at: number | null }
+export interface ImportGroup {
+  title: string; season: number; episodes: WatchedEpisode[]; unnumbered: NamedEpisode[];
+  show_id: number | null; show: string | null; show_title: string | null; hit: MetadataHit | null; new_episodes: number;
+  /** The source calls it a film, so a series of that name is something else. */
+  film: boolean;
+  /** Why this should be looked at before it is recorded. */
+  note: string | null;
+}
+export interface ImportPreview { service: string; anime_only: boolean; groups: ImportGroup[]; warnings: string[]; profiles: string[] }
+export interface Identified { hit: MetadataHit | null; confident: boolean; episodes: WatchedEpisode[]; unnumbered: NamedEpisode[] }
+/** `show` is the `parsed_title` of the library show, not its id: ids are reused. */
+export interface StreamedGroup { title: string; season: number; show: string | null; hit: MetadataHit | null; episodes: WatchedEpisode[] }
+export interface StreamedResult { shows: number; episodes: number; files_marked: number; show_ids: number[] }
+export type Tracker = 'anilist' | 'mal' | 'kitsu';
+export type AccountId = 'crunchyroll' | 'hidive';
+export interface StreamingAccount { id: AccountId; label: string; connected: boolean }
 export type ShowSort = 'title' | 'unwatched' | 'last-played' | 'recently-added' | 'recently-updated' | 'recently-downloaded';
 
 /** Label for each ordering, phrased as what the reader gets rather than which column it uses. */
@@ -30,10 +51,12 @@ export const SHOW_SORTS: { value: ShowSort; label: string }[] = [
   { value: 'recently-downloaded', label: 'Recently added torrents' }
 ];
 
+/** "true" hides shows with no files from the shelf. */
+export const HIDE_STREAMED_KEY = 'library_hide_streamed' as const;
 // Backend echoes this key (see SETTING_LIBRARY_SORT in src-tauri/src/commands.rs).
 export const LIBRARY_SORT_KEY = 'library_sort' as const;
 
-export interface ShowCard { id: number; display_title: string; cover_url: string | null; cover_path: string | null; episode_count: number; unwatched_count: number }
+export interface ShowCard { id: number; parsed_title: string; display_title: string; /** The name to find it by: a loose match displays its entry's title. */ known_as: string; cover_url: string | null; cover_path: string | null; episode_count: number; unwatched_count: number; streamed_count: number }
 export interface ScanSummary { files_seen: number; episodes_added: number; episodes_updated: number; episodes_missing: number; errors: string[]; low_confidence_folders: string[] }
 export interface InspectChange { path: string; from: string; to: string }
 export interface LibraryStatus {
@@ -77,7 +100,7 @@ export interface PlaybackChanged { episode_id: number; status: EpisodeStatus; po
 export type MetadataSource = 'anilist' | 'kitsu';
 export interface MetadataHit {
   id: number; source: MetadataSource; title_romaji: string; title_english: string | null;
-  cover_url: string | null; episodes: number | null;
+  cover_url: string | null; episodes: number | null; year: number | null;
 }
 export interface SearchResult { hits: MetadataHit[]; warnings: string[] }
 export interface RenameEntry { episode_id: number; old_path: string; new_path: string; conflict: string | null }
@@ -137,6 +160,7 @@ export type SettingsMap = Record<string, string> & {
   player_backend?: PlayerChoice;
   played_threshold?: string;
   library_sort?: ShowSort;
+  library_hide_streamed?: string;
   dlna_name?: string;
   dlna_port?: string;
   llm_api_key?: string;
@@ -206,6 +230,22 @@ export const api = {
   torrentRssList: () => invoke<RssFeedView[]>('torrent_rss_list'),
   torrentRssToggle: (label: string, enabled: boolean) => invoke<void>('torrent_rss_toggle', { label, enabled }),
    torrentRssRemove: (label: string) => invoke<void>('torrent_rss_remove', { label }),
+  streamingImportFile: (path: string, profile: string | null = null) =>
+    invoke<ImportPreview>('streaming_import_file', { path, profile }),
+  streamingTracker: (tracker: Tracker, user: string) => invoke<ImportPreview>('streaming_tracker', { tracker, user }),
+  streamingIdentify: (title: string, season: number, unnumbered: NamedEpisode[]) =>
+    invoke<Identified>('streaming_identify', { title, season, unnumbered }),
+  streamingCommit: (service: string, groups: StreamedGroup[]) =>
+    invoke<StreamedResult>('streaming_commit', { service, groups }),
+  /** Resolves false when the show held nothing else and is gone. */
+  streamingRemove: (showId: number, season: number, number: number) =>
+    invoke<boolean>('streaming_remove', { showId, season, number }),
+  streamingAccounts: () => invoke<StreamingAccount[]>('streaming_accounts'),
+  /** Crunchyroll takes its etp_rt cookie as `secret` and no user. */
+  streamingConnect: (account: AccountId, user: string, secret: string) =>
+    invoke<void>('streaming_connect', { account, user, secret }),
+  streamingDisconnect: (account: AccountId) => invoke<void>('streaming_disconnect', { account }),
+  streamingAccountHistory: (account: AccountId) => invoke<ImportPreview>('streaming_account_history', { account }),
   compareSources: (showId: number) => invoke<SourceComparison>('compare_sources', { showId }),
 };
 

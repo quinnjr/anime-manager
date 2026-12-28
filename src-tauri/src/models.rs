@@ -114,16 +114,63 @@ pub struct ShowDetail {
     pub total_episodes: Option<i64>,
     pub user_title_override: Option<String>,
     pub seasons: Vec<SeasonDetail>,
+    /// Episodes watched on a streaming service, whether or not a file for them exists here.
+    pub streamed: Vec<StreamedEpisode>,
+}
+
+/// One episode watched somewhere other than a file in this library.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StreamedEpisode {
+    pub season: u32,
+    pub number: u32,
+    pub service: String,
+    pub title: Option<String>,
+    pub watched_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchedEpisode {
+    pub number: u32,
+    pub title: Option<String>,
+    pub watched_at: Option<i64>,
+}
+
+/// One season of one show, as confirmed by the user, ready to record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StreamedGroup {
+    pub title: String,
+    pub season: u32,
+    /// `parsed_title` of the library show this belongs to; None creates one (or finds it by match
+    /// or title). Not a row id: a fold can delete the row while the user reviews the import, and
+    /// SQLite then gives its id to the next new show.
+    pub show: Option<String>,
+    pub hit: Option<MetadataHit>,
+    pub episodes: Vec<WatchedEpisode>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct StreamedResult {
+    pub shows: usize,
+    /// Episodes newly recorded or updated; a repeat import reports none.
+    pub episodes: usize,
+    /// Library files marked played because their episode was streamed.
+    pub files_marked: usize,
+    pub show_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShowCard {
     pub id: i64,
+    pub parsed_title: String,
     pub display_title: String,
+    /// The name to find it by: a loose match shows its entry's title, which names another work.
+    pub known_as: String,
     pub cover_url: Option<String>,
     pub cover_path: Option<String>,
+    /// Files on disk. Zero with a `streamed_count` is a show only ever streamed.
     pub episode_count: i64,
     pub unwatched_count: i64,
+    pub streamed_count: i64,
 }
 
 /// How the library grid is ordered. Every option answers a question someone actually asks of a
@@ -166,7 +213,8 @@ impl ShowSort {
             ),
             // NULL sorts lowest in SQLite, so never-played shows land at the end under DESC.
             Self::LastPlayed => format!(
-                "(SELECT MAX(e.last_played_at) {episodes_of}) DESC, {dt} COLLATE NOCASE ASC"
+                "(SELECT MAX(t) FROM (SELECT MAX(e.last_played_at) AS t {episodes_of}
+                  UNION ALL SELECT MAX(watched_at) FROM streamed_episodes WHERE show_id = s.id)) DESC, {dt} COLLATE NOCASE ASC"
             ),
             Self::RecentlyAdded => format!("s.created_at DESC, {dt} COLLATE NOCASE ASC"),
             Self::RecentlyUpdated => {
@@ -248,6 +296,9 @@ pub struct MetadataHit {
     pub title_english: Option<String>,
     pub cover_url: Option<String>,
     pub episodes: Option<i64>,
+    /// The year it began.
+    #[serde(default)]
+    pub year: Option<i64>,
 }
 
 /// Cross-search result. `warnings` names providers that failed, so "nothing matched" and

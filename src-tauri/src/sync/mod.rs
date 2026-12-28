@@ -45,6 +45,9 @@ pub struct SyncRuntime {
     /// The (mtime, size) this machine's own file had right after it last wrote it.
     /// Anything else there later means another machine is writing under this id.
     pub own_seen: Option<folder::Seen>,
+    /// Streaming records stored by a version that could not read them have been applied. They are
+    /// no longer news, so a round would pass them by; the first round of each run takes them all.
+    pub streamed_applied: bool,
 }
 
 /// The part of the runtime the status shows. Kept as a separate snapshot so the
@@ -265,6 +268,12 @@ fn apply_keys(c: &Connection, keys: &[String]) -> Result<(apply::Applied, usize)
 pub(crate) fn settle(db: &Db, applied: &apply::Applied) -> Result<()> {
     if applied.library_changed {
         db.merge_duplicate_shows()?;
+        // Streaming records that just arrived cover files already here.
+        db.settle_streamed()?;
+        db.with(|c| store::atomically(c, || {
+            store::keep_forgotten(c)?;
+            store::offer_unwatched(c)
+        }))?;
     }
     if applied.disarm_llm {
         crate::llm::Llm::mark_tested(db, false)?;
@@ -282,7 +291,15 @@ pub fn round(db: &Db, rt: &mut SyncRuntime, force_write: bool) -> Result<RoundOu
         return Ok(RoundOutcome::default());
     }
     let incoming = read(rt, &cfg);
-    let (applied, bad) = merge_then(db, rt, incoming, |c, changed| apply_keys(c, &changed))?;
+    let catch_up = !rt.streamed_applied;
+    let (applied, bad) = merge_then(db, rt, incoming, |c, mut changed| {
+        if catch_up {
+            let stored = column::<String>(c, "SELECT key FROM sync_records WHERE key >= '[\"stream\",' AND key < '[\"stream\"-'")?;
+            changed.extend(stored);
+        }
+        apply_keys(c, &changed)
+    })?;
+    rt.streamed_applied = true;
     if bad > 0 {
         rt.note(format!("{bad} stored record(s) were unreadable and were not applied."));
     }
@@ -306,6 +323,11 @@ pub fn join(db: &Db, rt: &mut SyncRuntime) -> Result<RoundOutcome> {
     let incoming = read(rt, &cfg);
     let applied = merge_then(db, rt, incoming, |c, _| {
         publish_existing_in(c, None)?;
+        // Folds made before this machine synced: all the share says of those names predates them.
+        c.execute(
+            "UPDATE streamed_episodes SET folded_seq = (SELECT COALESCE(MAX(seq), 0) FROM sync_records) WHERE folded_seq = 0",
+            [],
+        )?;
         apply::apply_all(c)
     })?;
     settle(db, &applied)?;
@@ -373,7 +395,12 @@ fn publish_existing_in(tx: &Connection, only_root: Option<i64>) -> Result<()> {
         "SELECT id FROM episodes
          WHERE CASE WHEN status = 'missing' THEN prev_status ELSE status END = 'played'
             OR (CASE WHEN status = 'missing' THEN prev_status ELSE status END = 'unplayed'
-                AND position_secs > 0)",
+                AND (position_secs > 0
+                  -- A streamed episode is watched everywhere unless told otherwise, so here
+                  -- unwatched is a judgement and not the default.
+                  OR (last_played_at IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM streamed_episodes st JOIN seasons se ON se.show_id = st.show_id AND se.number = st.season
+                    WHERE se.id = episodes.season_id AND st.number = episodes.number))))",
     )?;
     for id in episodes {
         let Some((key, value)) = store::episode_value_keeping_missing(tx, id)? else { continue };
@@ -395,6 +422,9 @@ fn publish_existing_in(tx: &Connection, only_root: Option<i64>) -> Result<()> {
 
     for id in column::<i64>(tx, "SELECT id FROM shows")? {
         offer(tx, store::show_match_entry(tx, id)?)?;
+        for entry in store::folded_match_entries(tx, id)? {
+            offer(tx, Some(entry))?;
+        }
         offer(tx, store::show_title_override_entry(tx, id)?)?;
         offer(tx, store::prefs_entry(tx, id)?)?;
     }
@@ -413,6 +443,13 @@ fn publish_existing_in(tx: &Connection, only_root: Option<i64>) -> Result<()> {
     }
     for l in column::<String>(tx, "SELECT label FROM rss_feeds")? {
         offer(tx, Some(store::rss_entry(tx, &l)?))?;
+    }
+    let streamed: Vec<(String, u32, u32, String)> = {
+        let mut st = tx.prepare("SELECT origin, season, number, service FROM streamed_episodes")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<std::result::Result<_, _>>()?
+    };
+    for (origin, season, number, service) in streamed {
+        offer(tx, store::streamed_entry(tx, &origin, season, number, &service)?)?;
     }
     for name in SYNCED_SETTINGS {
         offer(tx, store::setting_entry(tx, name)?)?;

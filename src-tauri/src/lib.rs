@@ -16,6 +16,8 @@ pub mod player;
 pub mod player_detect;
 pub mod rename;
 pub mod scanner;
+pub mod streaming;
+pub mod streaming_commands;
 pub mod sync;
 pub mod sync_commands;
 pub mod torrent;
@@ -79,6 +81,7 @@ pub fn run() {
             db,
             player: Arc::new(player::Player::new()),
             providers: Arc::new(metadata::Providers::new()),
+            accounts: Arc::new(streaming::accounts::Accounts::default()),
             matching: Arc::new(llm::AssistQueue::default()),
             assist: Arc::new(llm::AssistQueue::default()),
             dlna: commands::DlnaState::default(),
@@ -134,6 +137,15 @@ pub fn run() {
             torrent_commands::torrent_rss_list,
             torrent_commands::torrent_rss_toggle,
             torrent_commands::torrent_rss_remove,
+            streaming_commands::streaming_import_file,
+            streaming_commands::streaming_tracker,
+            streaming_commands::streaming_accounts,
+            streaming_commands::streaming_connect,
+            streaming_commands::streaming_disconnect,
+            streaming_commands::streaming_account_history,
+            streaming_commands::streaming_identify,
+            streaming_commands::streaming_commit,
+            streaming_commands::streaming_remove,
             sync_commands::sync_status,
             sync_commands::sync_configure,
             sync_commands::sync_map_root,

@@ -14,6 +14,8 @@
   import { extractResolution, formatSize, formatSourceComparison, parseBatchRange, summariseWanted } from '#lib/nyaaDisplay.ts';
   import { batchSendKey, isSavePathInsideRoots, matchBatch, sendButtonState, torrentsForShow } from '#lib/torrentDisplay.ts';
   import { errMessage } from '#lib/errors.ts';
+  import ModalShell from '#lib/components/ModalShell.svelte';
+  import StreamedForm from '#lib/components/StreamedForm.svelte';
   import SeasonList from '#lib/components/SeasonList.svelte';
   import TorrentRow from '#lib/components/TorrentRow.svelte';
 
@@ -22,6 +24,7 @@
   let highlight = $state(0);
   let rematchOpen = $state(false);
   let renameOpen = $state(false);
+  let streamedOpen = $state(false);
   let renameTarget = $state<RenameTarget | null>(null);
   let inspecting = $state(false);
   let finding = $state(false);
@@ -188,6 +191,25 @@
   // time. `rows` is that same order flattened, which is what the arrow keys walk.
   const seasons = $derived(show?.seasons ?? []);
   const rows = $derived(flatten(seasons));
+  // Renaming, checking and gap-finding all work from files.
+  const hasFiles = $derived(rows.length > 0);
+
+  // Forgetting the last record deletes the show, and the event saying so can arrive first:
+  // reloading then would report a merge that never happened.
+  let forgetting = false;
+  // A re-match can fold this show into another; its event arrives before the answer naming which.
+  let rematching = false;
+
+  async function forget(season: number, number: number) {
+    if (!show) return;
+    forgetting = true;
+    try {
+      // The show goes with its last record when nothing of it is on disk.
+      if (!(await api.streamingRemove(show.id, season, number))) { await goto('/'); return; }
+    } catch (e) { toasts.error(e); }
+    forgetting = false;
+    await load();
+  }
 
   // A background assist run can merge this show into another and delete it while the page is
   // open; reloading it then errors forever and the page sticks on "Loading…".
@@ -200,6 +222,7 @@
   let searchGeneration = 0;
 
   async function load() {
+    if (forgetting || rematching) return;
     const mine = ++generation;
     try {
       const next = await api.getShow(id);
@@ -334,11 +357,13 @@
     const us = [onEvent('show-updated', load), onEvent('library-changed', load), onEvent('playback-changed', load), onEvent('torrent-changed', loadTorrentState)];
     const key = (e: KeyboardEvent) => {
       // Settings lives in the layout, so a local open-flag cannot see it; ask the event target.
-      if (rows.length === 0 || rematchOpen || renameOpen || isTypingTarget(e.target)) return;
+      if (rematchOpen || renameOpen || streamedOpen || isTypingTarget(e.target)) return;
       if (e.key === 'Escape') { void goBack(); return; }
+      if (rows.length === 0) return;
       if (e.key === 'ArrowDown') { e.preventDefault(); highlight = Math.min(highlight + 1, rows.length - 1); }
       if (e.key === 'ArrowUp') { e.preventDefault(); highlight = Math.max(highlight - 1, 0); }
-      if (e.key === 'Enter') {
+      // Enter on a focused button or link is that control's, not Play.
+      if (e.key === 'Enter' && !(e.target as HTMLElement | null)?.closest?.('button, a')) {
         const ep = rows[highlight]?.group.primary;
         if (ep && ep.status !== 'missing') api.play(ep.id).catch((err) => toasts.error(err));
       }
@@ -385,13 +410,14 @@
 
         <div class="mt-4 flex flex-wrap gap-2">
           <button class="btn" onclick={() => (rematchOpen = true)}>Re-match</button>
-          <button class="btn" onclick={() => openRename({ type: 'show', id: show!.id })}>Rename files</button>
-          <button class="btn" disabled={inspecting}
+          <button class="btn" title="Record episodes you watched on a streaming service" onclick={() => (streamedOpen = true)}>Watched elsewhere</button>
+          <button class="btn" disabled={!hasFiles} onclick={() => openRename({ type: 'show', id: show!.id })}>Rename files</button>
+          <button class="btn" disabled={inspecting || !hasFiles}
             title="Ask the configured model to check every season and episode number in this show"
             onclick={inspect}>
             {inspecting ? 'Checking…' : 'Check seasons with AI'}
           </button>
-          <button class="btn" disabled={finding}
+          <button class="btn" disabled={finding || !hasFiles}
             title="Search Nyaa for episodes missing from this show"
             onclick={findMissing}>
             {finding ? 'Finding…' : 'Find missing'}
@@ -565,10 +591,15 @@
     </section>
   {/if}
 
-  <SeasonList {seasons} highlightedId={rows[highlight]?.group.primary.id ?? null}
+  <SeasonList {seasons} streamed={show.streamed} onForget={(season, number) => void forget(season, number)} highlightedId={rows[highlight]?.group.primary.id ?? null}
     onRename={(episodeId) => openRename({ type: 'episode', id: episodeId })} />
 
-  <RematchModal showId={show.id} initialQuery={show.parsed_title} bind:open={rematchOpen} onDone={load} />
+  <RematchModal showId={show.id} initialQuery={show.parsed_title} bind:open={rematchOpen}
+    busy={(on) => (rematching = on)}
+    onDone={(next) => void (next.id === id ? load() : goto(`/show/${next.id}`))} />
+  <ModalShell bind:open={streamedOpen} title="Watched elsewhere" titleId="streamed-title" onClose={() => (streamedOpen = false)}>
+    <StreamedForm {show} onDone={() => { streamedOpen = false; void load(); }} />
+  </ModalShell>
   <RenameModal target={renameTarget} bind:open={renameOpen} onDone={load} />
 {:else}
   <p class="tag">Reading show…</p>
